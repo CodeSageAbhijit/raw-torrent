@@ -63,3 +63,17 @@ build_error*.log
 # Torrents storage default folder
 /downloads/
 /rawtorrent-data/
+
+# Rust build artifacts
+**/target/
+
+# Packaged binaries & generated jniLibs
+/dist/
+
+# Flutter & Android build caches
+/app_flutter/build/
+/app_flutter/.dart_tool/
+/app_flutter/android/.gradle/
+/app_flutter/android/.kotlin/
+/app_flutter/android/local.properties
+/app_flutter/android/app/build/

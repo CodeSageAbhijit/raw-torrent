@@ -1,0 +1,64 @@
+name: Build Desktop (Windows & macOS)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'app_desktop/**'
+      - 'rust_core/**'
+      - 'app_flutter/assets/fonts/**'
+      - '.github/workflows/build_windows.yml'
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app_desktop
+
+      - name: Build RawTorrent Desktop (GPUI + rawtorrent_core)
+        working-directory: app_desktop
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Upload Windows executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: rawtorrent-desktop-windows-x64
+          path: app_desktop/target/x86_64-pc-windows-msvc/release/rawtorrent-desktop.exe
+          if-no-files-found: error
+
+  build-macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app_desktop
+
+      - name: Build RawTorrent Desktop (macOS GPUI + rawtorrent_core)
+        working-directory: app_desktop
+        run: cargo build --release
+
+      - name: Package RawTorrent.app bundle with icon
+        run: bash scripts/package_macos_app.sh
+
+      - name: Upload macOS app bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: rawtorrent-desktop-macos-arm64
+          path: dist/macos/RawTorrent.app
+          if-no-files-found: error
