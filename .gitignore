@@ -77,3 +77,7 @@ build_error*.log
 /app_flutter/android/.kotlin/
 /app_flutter/android/local.properties
 /app_flutter/android/app/build/
+
+# Release website build outputs
+/website/node_modules/
+/website/dist/
