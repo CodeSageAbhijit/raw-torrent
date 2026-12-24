@@ -1,5 +1,11 @@
 {
+  "redirects": [
+    { "source": "/", "destination": "/rawtorrent", "permanent": false }
+  ],
   "rewrites": [
+    { "source": "/rawtorrent", "destination": "/index.html" },
+    { "source": "/rawtorrent/", "destination": "/index.html" },
+    { "source": "/rawtorrent/(.*)", "destination": "/$1" },
     { "source": "/(.*)", "destination": "/index.html" }
   ],
   "headers": [
