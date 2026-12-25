@@ -515,7 +515,7 @@ class AppleTabBar extends StatelessWidget {
     const items = [
       (AMIcon.home, 'Home'),
       (AMIcon.search, 'Discover'),
-      (AMIcon.queue, 'Queue'),
+      (AMIcon.queue, 'Downloads'),
       (AMIcon.live, 'Live'),
       (AMIcon.settings, 'Settings'),
     ];

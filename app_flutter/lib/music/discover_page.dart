@@ -242,6 +242,14 @@ class _DiscoverPageState extends State<DiscoverPage> {
   static const _categories = ['All', 'Open Movies', 'Linux ISOs', 'Audio', 'Software'];
 
   @override
+  void initState() {
+    super.initState();
+    _queryFocus.addListener(() {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
   void dispose() {
     _queryCtrl.dispose();
     _queryFocus.dispose();
@@ -370,54 +378,84 @@ class _DiscoverPageState extends State<DiscoverPage> {
           ),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 20),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-              decoration: BoxDecoration(
-                color: p.isDark ? p.card : p.groupedBg,
-                borderRadius: BorderRadius.circular(14),
-                border: Border.all(color: p.hairline),
-              ),
-              child: Row(
-                children: [
-                  AMGlyph(AMIcon.search, size: 18, color: p.textSecondary),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: EditableText(
-                      controller: _queryCtrl,
-                      focusNode: _queryFocus,
-                      style: musicStyle(color: p.text, size: 15, weight: FontWeight.w500),
-                      cursorColor: p.accent,
-                      backgroundCursorColor: p.fill,
-                      textInputAction: TextInputAction.search,
-                      onSubmitted: _search,
-                    ),
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () {
+                _queryFocus.requestFocus();
+                SystemChannels.textInput.invokeMethod('TextInput.show');
+              },
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                decoration: BoxDecoration(
+                  color: p.isDark ? p.card : p.groupedBg,
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(
+                    color: _queryFocus.hasFocus ? p.accent : p.hairline,
+                    width: _queryFocus.hasFocus ? 1.5 : 1.0,
                   ),
-                  if (_queryCtrl.text.isNotEmpty)
+                ),
+                child: Row(
+                  children: [
+                    AMGlyph(AMIcon.search, size: 18, color: p.textSecondary),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Stack(
+                        alignment: Alignment.centerLeft,
+                        children: [
+                          if (_queryCtrl.text.isEmpty)
+                            IgnorePointer(
+                              child: Text(
+                                'Search torrents…',
+                                style: musicStyle(color: p.textTertiary, size: 15, weight: FontWeight.w500),
+                              ),
+                            ),
+                          EditableText(
+                            controller: _queryCtrl,
+                            focusNode: _queryFocus,
+                            style: musicStyle(color: p.text, size: 15, weight: FontWeight.w500),
+                            cursorColor: p.accent,
+                            backgroundCursorColor: p.fill,
+                            showCursor: true,
+                            enableInteractiveSelection: true,
+                            autocorrect: false,
+                            textInputAction: TextInputAction.search,
+                            onChanged: (_) => setState(() {}),
+                            onSubmitted: _search,
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (_queryCtrl.text.isNotEmpty)
+                      GestureDetector(
+                        onTap: () {
+                          _queryCtrl.clear();
+                          setState(() {
+                            _results = const [];
+                            _searchError = null;
+                          });
+                          _queryFocus.requestFocus();
+                        },
+                        child: Padding(
+                          padding: const EdgeInsets.only(right: 8),
+                          child: AMGlyph(AMIcon.close, size: 16, color: p.textSecondary),
+                        ),
+                      ),
                     GestureDetector(
                       onTap: () {
-                        _queryCtrl.clear();
-                        setState(() {
-                          _results = const [];
-                          _searchError = null;
-                        });
+                        _queryFocus.unfocus();
+                        _search(_queryCtrl.text);
                       },
-                      child: Padding(
-                        padding: const EdgeInsets.only(right: 8),
-                        child: AMGlyph(AMIcon.close, size: 16, color: p.textSecondary),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                        decoration: BoxDecoration(color: p.accent, borderRadius: BorderRadius.circular(999)),
+                        child: Text(
+                          _searching ? '…' : 'Search',
+                          style: musicStyle(color: const Color(0xFFFFFFFF), size: 12.5, weight: FontWeight.w700),
+                        ),
                       ),
                     ),
-                  GestureDetector(
-                    onTap: () => _search(_queryCtrl.text),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                      decoration: BoxDecoration(color: p.accent, borderRadius: BorderRadius.circular(999)),
-                      child: Text(
-                        _searching ? '…' : 'Search',
-                        style: musicStyle(color: const Color(0xFFFFFFFF), size: 12.5, weight: FontWeight.w700),
-                      ),
-                    ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
           ),

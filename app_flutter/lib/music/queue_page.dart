@@ -66,7 +66,7 @@ class _QueuePageState extends State<QueuePage> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           AppleLargeHeader(
-            title: 'Queue',
+            title: 'Downloads',
             isDark: widget.isDark,
             onToggleTheme: widget.onToggleTheme,
             trailing: GestureDetector(
