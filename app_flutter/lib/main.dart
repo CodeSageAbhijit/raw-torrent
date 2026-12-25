@@ -35,6 +35,8 @@ class _RawTorrentMusicAppState extends State<RawTorrentMusicApp> {
   double _peakMbps = 0.0;
   int _tab = 0; // 0=Home, 1=Discover, 2=Queue, 3=Live, 4=Settings
   int? _expandedId;
+  int _expandedInitialMode = 0;
+  final List<int> _pendingFilePickIds = [];
   bool _engineReady = false;
   String? _engineError;
   String? _lastError;
@@ -49,7 +51,7 @@ class _RawTorrentMusicAppState extends State<RawTorrentMusicApp> {
   SessionModel? _moreTarget;
   SessionModel? _deleteTarget;
 
-  String _version = '0.2.0';
+  String _version = '0.2.1';
   String _downloadPath = '';
   double _ramGiB = 6.0;
   UpdateInfo? _availableUpdate;
@@ -82,7 +84,7 @@ class _RawTorrentMusicAppState extends State<RawTorrentMusicApp> {
       if (mounted) {
         setState(() {
           _engineReady = ok;
-          _version = (info['version'] as String?) ?? '0.2.0';
+          _version = (info['version'] as String?) ?? '0.2.1';
           _downloadPath = (info['downloadPath'] as String?) ?? '';
           _ramGiB = (info['ramGiB'] as num?)?.toDouble() ?? 6.0;
           final err = (info['error'] as String?) ?? '';
@@ -148,6 +150,20 @@ class _RawTorrentMusicAppState extends State<RawTorrentMusicApp> {
           if (_speedHistory.length > 56) _speedHistory.removeAt(0);
         }
       });
+      // Auto-open the Files selector for newly added multi-file torrents!
+      if (_expandedId == null && _pendingFilePickIds.isNotEmpty) {
+        final pid = _pendingFilePickIds.first;
+        final files = await EngineBridge.files(pid);
+        if (files.isNotEmpty) {
+          _pendingFilePickIds.removeAt(0);
+          if (mounted && files.length > 1) {
+            setState(() {
+              _expandedInitialMode = 4; // Files tab
+              _expandedId = pid;
+            });
+          }
+        }
+      }
     } catch (_) {}
   }
 
@@ -187,7 +203,8 @@ class _RawTorrentMusicAppState extends State<RawTorrentMusicApp> {
     final (id, err) = await EngineBridge.addMagnet(t);
     if (id >= 0) {
       _linkCtrl.clear();
-      _toast('Added to queue');
+      _pendingFilePickIds.add(id);
+      _toast('Added to Downloads');
       await _poll();
     } else {
       _toast(err.isNotEmpty ? err : 'Could not add link', error: true);
@@ -198,7 +215,8 @@ class _RawTorrentMusicAppState extends State<RawTorrentMusicApp> {
     final (cancelled, id, err) = await EngineBridge.pickTorrent();
     if (cancelled) return;
     if (id >= 0) {
-      _toast('Added to queue');
+      _pendingFilePickIds.add(id);
+      _toast('Added to Downloads');
       await _poll();
     } else {
       _toast(err.isNotEmpty ? err : 'Could not read file', error: true);
@@ -428,9 +446,14 @@ class _RawTorrentMusicAppState extends State<RawTorrentMusicApp> {
           if (expanded != null)
             Positioned.fill(
               child: NowDownloadingSheet(
+                key: ValueKey('sheet-${expanded.id}-$_expandedInitialMode'),
                 session: expanded,
+                initialMode: _expandedInitialMode,
                 exporting: _exportingIds.contains(expanded.id),
-                onClose: () => setState(() => _expandedId = null),
+                onClose: () => setState(() {
+                  _expandedId = null;
+                  _expandedInitialMode = 0;
+                }),
                 onTogglePause: () async {
                   _sfx('click');
                   if (expanded.isPaused) {

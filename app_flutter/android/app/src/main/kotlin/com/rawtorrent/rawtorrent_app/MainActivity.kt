@@ -86,7 +86,7 @@ class MainActivity : FlutterActivity() {
                 val ok = NativeEngine.ensureInitialized(applicationContext, turboMode = AppPrefs.load(applicationContext).profile == 3)
                 val info = mapOf(
                     "ok" to ok,
-                    "version" to (if (ok) runCatching { NativeEngine.nativeVersion() }.getOrDefault("0.2.0") else "0.2.0"),
+                    "version" to (if (ok) runCatching { NativeEngine.nativeVersion() }.getOrDefault("0.2.1") else "0.2.1"),
                     "error" to (if (ok) "" else runCatching { NativeEngine.nativeLastError() }.getOrDefault("Engine failed to start")),
                     "ramGiB" to NativeEngine.detectedRamGiB(applicationContext),
                     "downloadPath" to NativeEngine.getDownloadPath(applicationContext),

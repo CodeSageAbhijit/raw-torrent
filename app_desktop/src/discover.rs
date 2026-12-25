@@ -91,6 +91,31 @@ impl SortMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueryIntent {
+    LlmOrModel,
+    Dataset,
+    Book,
+    VideoOrMovie,
+    Audio,
+    SoftwareOrOs,
+    General,
+}
+
+impl QueryIntent {
+    pub fn label(self) -> &'static str {
+        match self {
+            QueryIntent::LlmOrModel => "AI / Model",
+            QueryIntent::Dataset => "Dataset",
+            QueryIntent::Book => "Book / Paper",
+            QueryIntent::VideoOrMovie => "Video",
+            QueryIntent::Audio => "Audio",
+            QueryIntent::SoftwareOrOs => "OS / Software",
+            QueryIntent::General => "General",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DiscoverItem {
     pub id: String,
@@ -112,6 +137,8 @@ pub struct DiscoverItem {
     pub downloads: u64,
     pub score: u8,
     pub source: &'static str,
+    pub format_tags: Vec<String>,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -120,6 +147,7 @@ pub struct SearchBatch {
     pub academic_matches: usize,
     pub archive_total: usize,
     pub archive_loaded: usize,
+    pub detected_intent: QueryIntent,
 }
 
 pub const CATEGORIES: [&str; 8] = [
@@ -136,7 +164,12 @@ pub const CATEGORIES: [&str; 8] = [
 const ACADEMIC_DB_URL: &str = "https://academictorrents.com/database.xml";
 const ACADEMIC_CACHE_TTL_SECS: u64 = 12 * 3600;
 const ARCHIVE_PAGE_SIZE: usize = 100;
-const SCRAPE_TRACKERS: [&str; 2] = ["tracker.opentrackr.org:1337", "open.demonii.com:1337"];
+const SCRAPE_TRACKERS: [&str; 3] = [
+    "tracker.opentrackr.org:1337",
+    "open.demonii.com:1337",
+    "exodus.desync.com:6969",
+];
+const ACADEMIC_SCRAPE_URL: &str = "https://academictorrents.com/scrape.php";
 
 static ACADEMIC_MEM: OnceLock<Mutex<Vec<AcademicEntry>>> = OnceLock::new();
 
@@ -173,6 +206,8 @@ pub fn curated_catalog() -> Vec<DiscoverItem> {
             downloads: 0,
             score: 96,
             source: "Official",
+            format_tags: vec!["ISO".into(), "AMD64".into()],
+            warnings: Vec::new(),
         },
         DiscoverItem {
             id: "debian-12.9.0-amd64-netinst.iso".into(),
@@ -193,6 +228,8 @@ pub fn curated_catalog() -> Vec<DiscoverItem> {
             downloads: 0,
             score: 95,
             source: "Official",
+            format_tags: vec!["ISO".into(), "AMD64".into()],
+            warnings: Vec::new(),
         },
         DiscoverItem {
             id: "BigBuckBunny_328".into(),
@@ -213,6 +250,8 @@ pub fn curated_catalog() -> Vec<DiscoverItem> {
             downloads: 0,
             score: 92,
             source: "Archive",
+            format_tags: vec!["CC-BY".into(), "VIDEO".into()],
+            warnings: Vec::new(),
         },
         DiscoverItem {
             id: "Sintel".into(),
@@ -233,6 +272,8 @@ pub fn curated_catalog() -> Vec<DiscoverItem> {
             downloads: 0,
             score: 91,
             source: "Archive",
+            format_tags: vec!["CC-BY".into(), "VIDEO".into()],
+            warnings: Vec::new(),
         },
         DiscoverItem {
             id: "TearsOfSteel".into(),
@@ -253,6 +294,8 @@ pub fn curated_catalog() -> Vec<DiscoverItem> {
             downloads: 0,
             score: 90,
             source: "Archive",
+            format_tags: vec!["CC-BY".into(), "VIDEO".into()],
+            warnings: Vec::new(),
         },
         DiscoverItem {
             id: "ElephantsDream".into(),
@@ -273,6 +316,8 @@ pub fn curated_catalog() -> Vec<DiscoverItem> {
             downloads: 0,
             score: 88,
             source: "Archive",
+            format_tags: vec!["CC-BY".into(), "VIDEO".into()],
+            warnings: Vec::new(),
         },
     ]
 }
@@ -553,6 +598,158 @@ pub fn relevance_score(query_lc: &str, title_lc: &str, desc_lc: &str) -> f64 {
     (0.75 * (title_hits / total) + 0.25 * (all_hits / total)).clamp(0.0, 1.0)
 }
 
+/// Classifies what the user actually wants from their search string.
+pub fn classify_query_intent(query: &str, category_filter: &str) -> QueryIntent {
+    match category_filter {
+        "LLMs & AI" => return QueryIntent::LlmOrModel,
+        "Datasets" => return QueryIntent::Dataset,
+        "Books" => return QueryIntent::Book,
+        "Open Movies" => return QueryIntent::VideoOrMovie,
+        "Audio" => return QueryIntent::Audio,
+        "Linux ISOs" | "Software" => return QueryIntent::SoftwareOrOs,
+        _ => {}
+    }
+    let q = query.to_ascii_lowercase();
+    let has = |keys: &[&str]| keys.iter().any(|k| q.contains(k));
+    if has(&[
+        "gguf", "llm", "llama", "qwen", "gemma", "mistral", "mixtral", "deepseek",
+        "lora", "safetensors", "stable diffusion", "whisper", "flux", "weights",
+        "7b", "8b", "14b", "30b", "32b", "70b", "q4_k", "q5_k", "q6_k", "q8_0",
+        "fp16", "bf16", "model", "gpt", "bert", "phi-",
+    ]) {
+        QueryIntent::LlmOrModel
+    } else if has(&["dataset", "corpus", "mnist", "coco", "imagenet", "parquet", "jsonl", "csv", "benchmark"]) {
+        QueryIntent::Dataset
+    } else if has(&["iso", "linux", "ubuntu", "debian", "fedora", "arch", "kali", "mint", "installer"]) {
+        QueryIntent::SoftwareOrOs
+    } else if has(&["book", "ebook", "pdf", "epub", "paper", "arxiv", "textbook", "guide", "manual"]) {
+        QueryIntent::Book
+    } else if has(&["audiobook", "podcast", "flac", "mp3", "album", "audio", "music"]) {
+        QueryIntent::Audio
+    } else if has(&["movie", "film", "4k", "1080p", "720p", "video", "documentary", "lecture", "course"]) {
+        QueryIntent::VideoOrMovie
+    } else {
+        QueryIntent::General
+    }
+}
+
+/// Extracts concise format/quantization tags (e.g. `GGUF`, `Q4_K_M`, `ISO`, `PDF`, `FLAC`)
+/// so users immediately see *what* kind of file they're downloading.
+pub fn extract_format_tags(title: &str, desc: &str) -> Vec<String> {
+    let hay = format!("{} {}", title, desc).to_ascii_lowercase();
+    let mut tags: Vec<String> = Vec::new();
+    const MAP: &[(&str, &str)] = &[
+        ("gguf", "GGUF"),
+        ("safetensors", "safetensors"),
+        ("lora", "LoRA"),
+        ("q4_k_m", "Q4_K_M"),
+        ("q4_k_s", "Q4_K_S"),
+        ("q5_k_m", "Q5_K_M"),
+        ("q6_k", "Q6_K"),
+        ("q8_0", "Q8_0"),
+        ("_q8", "Q8"),
+        ("f16", "FP16"),
+        ("fp16", "FP16"),
+        ("bf16", "BF16"),
+        ("iso", "ISO"),
+        ("pdf", "PDF"),
+        ("epub", "EPUB"),
+        ("flac", "FLAC"),
+        ("mp3", "MP3"),
+        ("parquet", "Parquet"),
+        ("jsonl", "JSONL"),
+        ("csv", "CSV"),
+        ("4k", "4K"),
+        ("1080p", "1080p"),
+        ("sha-256", "SHA-256"),
+    ];
+    for (pat, label) in MAP {
+        if hay.contains(pat) && !tags.iter().any(|t| t == label) {
+            tags.push((*label).to_string());
+            if tags.len() >= 4 {
+                break;
+            }
+        }
+    }
+    tags
+}
+
+/// Pre-download sanity checker that warns users BEFORE downloading the wrong,
+/// broken, suspiciously tiny, or dead file. Returns `(warnings, intent_multiplier)`.
+pub fn inspect_item_safety(
+    intent: QueryIntent,
+    title: &str,
+    desc: &str,
+    category: &str,
+    size_bytes: u64,
+    health: HealthStatus,
+) -> (Vec<String>, f64) {
+    let mut warnings = Vec::new();
+    let mut mult = 1.0_f64;
+    let hay = format!("{} {}", title, desc).to_ascii_lowercase();
+
+    // 1. Detect explicit author warnings about broken/deprecated uploads.
+    if hay.contains("does not work")
+        || hay.contains("doesn't work")
+        || hay.contains("broken model")
+        || hay.contains("do not use")
+        || hay.contains("deprecated")
+        || hay.contains("corrupted")
+    {
+        warnings.push("Author note: broken or deprecated".into());
+        mult *= 0.45;
+    }
+
+    // 2. Detect category/type mismatch vs detected user intent.
+    let wrong_type = match intent {
+        QueryIntent::LlmOrModel => {
+            !matches!(category, "LLMs & AI" | "Datasets")
+                && !hay.contains("gguf")
+                && !hay.contains("safetensors")
+                && !hay.contains("lora")
+                && !hay.contains("model")
+        }
+        QueryIntent::SoftwareOrOs => {
+            !matches!(category, "Linux ISOs" | "Software") && !hay.contains("iso")
+        }
+        QueryIntent::Dataset => !matches!(category, "Datasets" | "LLMs & AI"),
+        QueryIntent::Book => !matches!(category, "Books") && !hay.contains("pdf") && !hay.contains("epub"),
+        QueryIntent::Audio => !matches!(category, "Audio"),
+        QueryIntent::VideoOrMovie => !matches!(category, "Open Movies"),
+        QueryIntent::General => false,
+    };
+    if wrong_type {
+        warnings.push("Likely wrong file type".into());
+        mult *= 0.22;
+    }
+
+    // 3. Size sanity check for common large-file intents.
+    if size_bytes > 0 {
+        let tiny_llm = intent == QueryIntent::LlmOrModel
+            && !hay.contains("lora")
+            && !hay.contains("adapter")
+            && (hay.contains("7b") || hay.contains("8b") || hay.contains("14b") || hay.contains("30b") || hay.contains("70b") || hay.contains("gguf"))
+            && size_bytes < 500 * 1024 * 1024;
+        let tiny_iso = intent == QueryIntent::SoftwareOrOs
+            && hay.contains("iso")
+            && size_bytes < 200 * 1024 * 1024;
+        let tiny_movie = intent == QueryIntent::VideoOrMovie
+            && (hay.contains("1080p") || hay.contains("4k"))
+            && size_bytes < 100 * 1024 * 1024;
+        if tiny_llm || tiny_iso || tiny_movie {
+            warnings.push("Suspiciously small file size".into());
+            mult *= 0.30;
+        }
+    }
+
+    // 4. Dead swarm warning.
+    if health == HealthStatus::Dead {
+        warnings.push("Dead swarm (0 seeders)".into());
+    }
+
+    (warnings, mult)
+}
+
 pub fn compute_health_score(
     query_lc: &str,
     title: &str,
@@ -698,26 +895,172 @@ async fn scrape_single_tracker(
     result
 }
 
+fn url_encode_bytes(raw: &[u8]) -> String {
+    let mut out = String::with_capacity(raw.len() * 3);
+    for &b in raw {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Minimal bencode parser for BEP-48 HTTP scrape responses:
+/// `d5:filesd20:<raw20>d8:completeiXe10:downloadediYe10:incompleteiZeeee`
+fn parse_bencode_scrape(data: &[u8]) -> HashMap<String, (u32, u32, u32)> {
+    fn read_uint(buf: &[u8], i: &mut usize) -> Option<u32> {
+        if *i >= buf.len() || buf[*i] != b'i' {
+            return None;
+        }
+        *i += 1;
+        let start = *i;
+        while *i < buf.len() && buf[*i] != b'e' {
+            *i += 1;
+        }
+        if *i >= buf.len() {
+            return None;
+        }
+        let s = std::str::from_utf8(&buf[start..*i]).ok()?;
+        *i += 1;
+        s.parse::<u32>().ok()
+    }
+    fn read_bytes<'a>(buf: &'a [u8], i: &mut usize) -> Option<&'a [u8]> {
+        let start = *i;
+        while *i < buf.len() && buf[*i] != b':' {
+            if !buf[*i].is_ascii_digit() {
+                return None;
+            }
+            *i += 1;
+        }
+        if *i >= buf.len() {
+            return None;
+        }
+        let len: usize = std::str::from_utf8(&buf[start..*i]).ok()?.parse().ok()?;
+        *i += 1;
+        if *i + len > buf.len() {
+            return None;
+        }
+        let slice = &buf[*i..*i + len];
+        *i += len;
+        Some(slice)
+    }
+
+    let mut out = HashMap::new();
+    let needle = b"5:filesd";
+    let Some(pos) = data.windows(needle.len()).position(|w| w == needle) else {
+        return out;
+    };
+    let mut i = pos + needle.len();
+    while i < data.len() && data[i] != b'e' {
+        let Some(hash_bytes) = read_bytes(data, &mut i) else {
+            break;
+        };
+        if hash_bytes.len() != 20 || i >= data.len() || data[i] != b'd' {
+            break;
+        }
+        i += 1;
+        let (mut complete, mut downloaded, mut incomplete) = (0u32, 0u32, 0u32);
+        while i < data.len() && data[i] != b'e' {
+            let Some(key) = read_bytes(data, &mut i) else {
+                return out;
+            };
+            let val = read_uint(data, &mut i);
+            match (key, val) {
+                (b"complete", Some(v)) => complete = v,
+                (b"downloaded", Some(v)) => downloaded = v,
+                (b"incomplete", Some(v)) => incomplete = v,
+                _ => {
+                    // skip unknown string or nested value conservatively by aborting this record
+                    break;
+                }
+            }
+        }
+        if i < data.len() && data[i] == b'e' {
+            i += 1;
+        }
+        let hex: String = hash_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        out.insert(hex, (complete, downloaded, incomplete));
+    }
+    out
+}
+
+async fn scrape_academic_http(hashes: &[String]) -> HashMap<String, (u32, u32, u32)> {
+    let mut merged = HashMap::new();
+    let Ok(client) = reqwest::Client::builder()
+        .user_agent("RawTorrent/0.2")
+        .timeout(Duration::from_secs(5))
+        .build()
+    else {
+        return merged;
+    };
+    // Academic Torrents' PHP scrape endpoint only honors a single `info_hash` per request,
+    // so query top hits individually in small parallel batches.
+    for chunk in hashes.iter().take(24).collect::<Vec<_>>().chunks(6) {
+        let futs = chunk.iter().filter_map(|h| {
+            let raw = hex_to_20(h)?;
+            let url = format!("{ACADEMIC_SCRAPE_URL}?info_hash={}", url_encode_bytes(&raw));
+            let c = client.clone();
+            Some(async move {
+                let resp = c.get(&url).send().await.ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                let bytes = resp.bytes().await.ok()?;
+                Some(parse_bencode_scrape(&bytes))
+            })
+        });
+        let results = futures_or_sequential_scrape(futs).await;
+        for map in results {
+            for (k, v) in map {
+                merged.insert(k, v);
+            }
+        }
+    }
+    merged
+}
+
+async fn futures_or_sequential_scrape<I, F>(futs: I) -> Vec<HashMap<String, (u32, u32, u32)>>
+where
+    I: IntoIterator<Item = F>,
+    F: std::future::Future<Output = Option<HashMap<String, (u32, u32, u32)>>> + Send + 'static,
+{
+    let handles: Vec<_> = futs.into_iter().map(tokio::spawn).collect();
+    let mut out = Vec::new();
+    for h in handles {
+        if let Ok(Some(m)) = h.await {
+            out.push(m);
+        }
+    }
+    out
+}
+
 async fn scrape_live_health(hashes: &[String]) -> HashMap<String, (u32, u32, u32)> {
     if hashes.is_empty() {
         return HashMap::new();
     }
-    // Cap concurrent UDP scrape at first 222 hashes (3 UDP packets per tracker) so UI stays instant.
+    // Scrape Academic Torrents authoritative HTTP tracker + 3 open BEP-15 UDP trackers in parallel.
     let subset = &hashes[..hashes.len().min(222)];
-    let (r1, r2) = tokio::join!(
+    let acad_subset = &hashes[..hashes.len().min(80)];
+    let (ra, r1, r2, r3) = tokio::join!(
+        scrape_academic_http(acad_subset),
         scrape_single_tracker(SCRAPE_TRACKERS[0], subset),
         scrape_single_tracker(SCRAPE_TRACKERS[1], subset),
+        scrape_single_tracker(SCRAPE_TRACKERS[2], subset),
     );
-    let mut merged = r1;
-    for (k, v) in r2 {
-        merged
-            .entry(k)
-            .and_modify(|cur| {
-                cur.0 = cur.0.max(v.0);
-                cur.1 = cur.1.max(v.1);
-                cur.2 = cur.2.max(v.2);
-            })
-            .or_insert(v);
+    let mut merged = ra;
+    for map in [r1, r2, r3] {
+        for (k, v) in map {
+            merged
+                .entry(k)
+                .and_modify(|cur| {
+                    cur.0 = cur.0.max(v.0);
+                    cur.1 = cur.1.max(v.1);
+                    cur.2 = cur.2.max(v.2);
+                })
+                .or_insert(v);
+        }
     }
     merged
 }
@@ -727,11 +1070,32 @@ async fn search_archive_page(
     category: &str,
     start: usize,
 ) -> Result<(Vec<DiscoverItem>, usize), String> {
-    let q = query.trim().replace(['"', '\''], "");
-    if q.is_empty() {
+    let q: String = query
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == ' ' || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let tokens: Vec<&str> = q.split_whitespace().filter(|t| !t.is_empty()).collect();
+    if tokens.is_empty() {
         return Ok((Vec::new(), 0));
     }
-    // Academic-only categories don't need to bloat Internet Archive noise unless All/Datasets/LLMs/Books.
+    let t_clause = tokens
+        .iter()
+        .map(|t| format!("title:{t}"))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let s_clause = tokens
+        .iter()
+        .map(|t| format!("subject:{t}"))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    // Match title or subject tokens and drop ArchiveBot WARC web-dumps & bare collection nodes.
     let collection_clause = match category {
         "LLMs & AI" => "AND (mediatype:data OR collection:opensource_software OR mediatype:software)",
         "Datasets" => "AND (mediatype:data OR collection:opensource)",
@@ -743,9 +1107,9 @@ async fn search_archive_page(
         _ => "",
     };
     let full_q = if collection_clause.is_empty() {
-        format!("({q}) AND format:\"Archive BitTorrent\"")
+        format!("(({t_clause}) OR ({s_clause})) AND -mediatype:(web collection) AND format:\"Archive BitTorrent\"")
     } else {
-        format!("({q}) {collection_clause} AND format:\"Archive BitTorrent\"")
+        format!("(({t_clause}) OR ({s_clause})) {collection_clause} AND -mediatype:(web collection) AND format:\"Archive BitTorrent\"")
     };
     let url = format!(
         "https://archive.org/advancedsearch.php?q={}&fl%5B%5D=identifier&fl%5B%5D=title&fl%5B%5D=description&fl%5B%5D=downloads&fl%5B%5D=item_size&fl%5B%5D=mediatype&fl%5B%5D=creator&fl%5B%5D=year&rows={ARCHIVE_PAGE_SIZE}&start={start}&sort%5B%5D=downloads+desc&output=json",
@@ -816,7 +1180,8 @@ async fn search_archive_page(
             _ => "Archive",
         }
         .to_string();
-        let score = compute_health_score(
+        let intent = classify_query_intent(&q, category);
+        let base_score = compute_health_score(
             &q_lc,
             &title,
             &full_desc,
@@ -825,6 +1190,16 @@ async fn search_archive_page(
             downloads,
             HealthStatus::WebSeed,
         );
+        let (warnings, mult) = inspect_item_safety(
+            intent,
+            &title,
+            &full_desc,
+            &media,
+            size_bytes,
+            HealthStatus::WebSeed,
+        );
+        let score = ((base_score as f64) * mult).round().clamp(1.0, 100.0) as u8;
+        let format_tags = extract_format_tags(&title, &full_desc);
         out.push(DiscoverItem {
             torrent_url: format!("https://archive.org/download/{id}/{id}_archive.torrent"),
             thumbnail_url: Some(format!("https://archive.org/services/img/{id}")),
@@ -844,6 +1219,8 @@ async fn search_archive_page(
             downloads,
             score,
             source: "Archive",
+            format_tags,
+            warnings,
         });
     }
     Ok((out, total))
@@ -859,8 +1236,10 @@ pub async fn search_all(query: &str, category: &str) -> Result<SearchBatch, Stri
             academic_matches: 0,
             archive_total: 0,
             archive_loaded: 0,
+            detected_intent: QueryIntent::General,
         });
     }
+    let detected_intent = classify_query_intent(&q, category);
     let q_lc = q.to_ascii_lowercase();
     let tokens: Vec<String> = q_lc
         .split_whitespace()
@@ -930,7 +1309,7 @@ pub async fn search_all(query: &str, category: &str) -> Result<SearchBatch, Stri
         } else {
             e.description.clone()
         };
-        let score = compute_health_score(
+        let base_score = compute_health_score(
             &q_lc,
             &e.title,
             &e.description,
@@ -939,6 +1318,16 @@ pub async fn search_all(query: &str, category: &str) -> Result<SearchBatch, Stri
             completed,
             health,
         );
+        let (warnings, mult) = inspect_item_safety(
+            detected_intent,
+            &e.title,
+            &e.description,
+            &e.display_category,
+            e.size_bytes,
+            health,
+        );
+        let score = ((base_score as f64) * mult).round().clamp(1.0, 100.0) as u8;
+        let format_tags = extract_format_tags(&e.title, &e.description);
         items.push(DiscoverItem {
             id: format!("at_{}", e.info_hash),
             torrent_url: format!("https://academictorrents.com/download/{}.torrent", e.info_hash),
@@ -958,6 +1347,8 @@ pub async fn search_all(query: &str, category: &str) -> Result<SearchBatch, Stri
             downloads: completed,
             score,
             source: "Academic",
+            format_tags,
+            warnings,
         });
     }
 
@@ -981,6 +1372,7 @@ pub async fn search_all(query: &str, category: &str) -> Result<SearchBatch, Stri
         academic_matches,
         archive_total,
         archive_loaded,
+        detected_intent,
     })
 }
 
@@ -1054,5 +1446,55 @@ mod tests {
         let dead = compute_health_score("llama", "Llama 3", "desc", 0, 5, 100, HealthStatus::Dead);
         assert!(healthy > low);
         assert!(low > dead);
+    }
+
+    #[test]
+    fn parses_bep48_http_scrape_response() {
+        let hash_bytes = hex_to_20("7889415f46de4b38cca4b662e4200acf7f07c79b").unwrap();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"d5:filesd20:");
+        raw.extend_from_slice(&hash_bytes);
+        raw.extend_from_slice(b"d8:completei12e10:downloadedi45e10:incompletei3eeee");
+        let parsed = parse_bencode_scrape(&raw);
+        assert_eq!(
+            parsed.get("7889415f46de4b38cca4b662e4200acf7f07c79b"),
+            Some(&(12, 45, 3))
+        );
+    }
+
+    #[test]
+    fn intent_parser_and_pre_download_checker_flag_wrong_and_broken_files() {
+        assert_eq!(classify_query_intent("llama 3.1 gguf", "All"), QueryIntent::LlmOrModel);
+        assert_eq!(classify_query_intent("mnist dataset", "All"), QueryIntent::Dataset);
+        assert_eq!(classify_query_intent("ubuntu 24.04 iso", "All"), QueryIntent::SoftwareOrOs);
+
+        // Children's book should be flagged wrong type for an LLM query!
+        let (w_book, m_book) = inspect_item_safety(
+            QueryIntent::LlmOrModel,
+            "Is Your Mama A Llama?",
+            "Children's picture book",
+            "Books",
+            12_000_000,
+            HealthStatus::WebSeed,
+        );
+        assert!(w_book.iter().any(|w| w.contains("wrong file type")));
+        assert!(m_book < 0.3);
+
+        // Broken author note should warn user BEFORE downloading 16 GB!
+        let (w_broken, m_broken) = inspect_item_safety(
+            QueryIntent::LlmOrModel,
+            "Llama 3.1 talktoaiQT GGUF",
+            "The author reports this model does not work.",
+            "LLMs & AI",
+            16_068_891_168,
+            HealthStatus::LowPeers,
+        );
+        assert!(w_broken.iter().any(|w| w.contains("broken")));
+        assert!(m_broken < 0.6);
+
+        let tags = extract_format_tags("Qwen 30B Q4_K_M GGUF", "SHA-256 verified weights");
+        assert!(tags.contains(&"GGUF".to_string()));
+        assert!(tags.contains(&"Q4_K_M".to_string()));
+        assert!(tags.contains(&"SHA-256".to_string()));
     }
 }

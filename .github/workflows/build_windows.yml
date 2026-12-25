@@ -46,9 +46,9 @@ jobs:
       - name: Publish Windows build to public GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.2.0
-          name: RawTorrent v0.2.0
-          body: Public native Rust builds for Windows (x64 .exe), macOS (Apple Silicon .dmg), and Android (ARM64 .apk). Zero sign-in required.
+          tag_name: v0.2.1
+          name: RawTorrent v0.2.1
+          body: Native Rust v0.2.1 — non-blocking magnet adds, smart Discover (Academic Torrents + Archive.org + BEP-15/BEP-48 health + pre-download safety checker), redesigned multi-file selector UX, and empty-selection bug fix.
           make_latest: true
           files: |
             rawtorrent-desktop-windows-x64.exe
@@ -83,9 +83,9 @@ jobs:
       - name: Publish macOS DMG to public GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.2.0
-          name: RawTorrent v0.2.0
-          body: Public native Rust builds for Windows (x64 .exe), macOS (Apple Silicon .dmg), and Android (ARM64 .apk). Zero sign-in required.
+          tag_name: v0.2.1
+          name: RawTorrent v0.2.1
+          body: Native Rust v0.2.1 — non-blocking magnet adds, smart Discover (Academic Torrents + Archive.org + BEP-15/BEP-48 health + pre-download safety checker), redesigned multi-file selector UX, and empty-selection bug fix.
           make_latest: true
           files: |
             RawTorrent-macOS-arm64.dmg

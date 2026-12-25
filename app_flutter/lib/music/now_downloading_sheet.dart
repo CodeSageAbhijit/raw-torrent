@@ -16,6 +16,7 @@ class NowDownloadingSheet extends StatefulWidget {
   final VoidCallback onTogglePause;
   final VoidCallback onExport;
   final VoidCallback onAskRemove;
+  final int initialMode;
 
   const NowDownloadingSheet({
     super.key,
@@ -25,6 +26,7 @@ class NowDownloadingSheet extends StatefulWidget {
     required this.onTogglePause,
     required this.onExport,
     required this.onAskRemove,
+    this.initialMode = 0,
   });
 
   @override
@@ -39,13 +41,15 @@ class _NowDownloadingSheetState extends State<NowDownloadingSheet> {
   final Set<int> _draftSelected = {};
   bool _filesLoaded = false;
   bool _savingFiles = false;
+  String? _filesError;
   Timer? _timer;
 
   @override
   void initState() {
     super.initState();
+    _mode = widget.initialMode;
     _poll();
-    _timer = Timer.periodic(const Duration(milliseconds: 700), (_) => _poll());
+    _timer = Timer.periodic(const Duration(milliseconds: 900), (_) => _poll());
   }
 
   @override
@@ -423,72 +427,202 @@ class _NowDownloadingSheetState extends State<NowDownloadingSheet> {
     );
   }
 
+  static (String name, String folder) _splitPath(String raw) {
+    final norm = raw.replaceAll('\\', '/');
+    final idx = norm.lastIndexOf('/');
+    if (idx < 0) return (norm, '');
+    final name = norm.substring(idx + 1);
+    return (name.isEmpty ? norm : name, norm.substring(0, idx));
+  }
+
+  static String _fileGroup(String raw) {
+    final norm = raw.replaceAll('\\', '/');
+    final name = norm.split('/').last;
+    final dot = name.lastIndexOf('.');
+    final ext = dot >= 0 ? name.substring(dot + 1).toLowerCase() : '';
+    if (const {'mp4', 'mkv', 'avi', 'mov', 'webm', 'wmv', 'm4v'}.contains(ext)) return 'video';
+    if (const {'mp3', 'flac', 'wav', 'aac', 'ogg', 'm4a', 'opus'}.contains(ext)) return 'audio';
+    if (const {'pdf', 'epub', 'txt', 'md', 'docx', 'doc', 'mobi', 'djvu', 'nfo'}.contains(ext)) return 'docs';
+    if (const {'gguf', 'safetensors', 'bin', 'pt', 'pth', 'onnx', 'parquet', 'csv', 'jsonl', 'json', 'tar', 'gz', 'zip', '7z', 'iso'}.contains(ext)) return 'data';
+    return 'other';
+  }
+
+  static (String label, Color color) _fileBadge(String raw) => switch (_fileGroup(raw)) {
+        'video' => ('VID', const Color(0xFFFA243C)),
+        'audio' => ('AUD', const Color(0xFFFF9F0A)),
+        'docs' => ('DOC', const Color(0xFF0A84FF)),
+        'data' => ('DAT', const Color(0xFF30D158)),
+        _ => ('FILE', const Color(0xFFAEAEB2)),
+      };
+
   Widget _buildFilesOverlay() {
     if (_files.isEmpty) {
       return Center(
         key: const ValueKey('files-empty'),
-        child: Text(
-          'Waiting for torrent metadata…',
-          style: musicStyle(color: const Color(0xAAFFFFFF), size: 15),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              'Resolving torrent metadata…',
+              style: musicStyle(color: const Color(0xEEFFFFFF), size: 15, weight: FontWeight.w700),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              'File list appears automatically once peers respond.',
+              style: musicStyle(color: const Color(0x99FFFFFF), size: 12.5),
+            ),
+          ],
         ),
       );
     }
+
+    final totalBytes = _files.fold<int>(0, (sum, f) => sum + f.length);
+    final selectedBytes = _files
+        .where((f) => _draftSelected.contains(f.index))
+        .fold<int>(0, (sum, f) => sum + f.length);
+    final selFrac = totalBytes > 0 ? (selectedBytes / totalBytes).clamp(0.0, 1.0) : 0.0;
+    final canApply = _draftSelected.isNotEmpty && !_savingFiles;
+    final groups = [
+      ('Video', _files.where((f) => _fileGroup(f.path) == 'video').map((f) => f.index).toList()),
+      ('Audio', _files.where((f) => _fileGroup(f.path) == 'audio').map((f) => f.index).toList()),
+      ('Docs', _files.where((f) => _fileGroup(f.path) == 'docs').map((f) => f.index).toList()),
+      ('Data', _files.where((f) => _fileGroup(f.path) == 'data').map((f) => f.index).toList()),
+    ].where((g) => g.$2.isNotEmpty).toList();
+
     return Container(
       key: const ValueKey('files'),
       padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(color: const Color(0x33000000), borderRadius: BorderRadius.circular(20)),
+      decoration: BoxDecoration(color: const Color(0x44000000), borderRadius: BorderRadius.circular(20)),
       child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             children: [
-              Text(
-                '${_draftSelected.length} / ${_files.length} selected',
-                style: musicStyle(color: const Color(0xDDFFFFFF), size: 12.5, weight: FontWeight.w700),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '${_draftSelected.length} of ${_files.length} files · ${fmtSize(selectedBytes)} / ${fmtSize(totalBytes)}',
+                      style: musicStyle(color: const Color(0xFFFFFFFF), size: 13, weight: FontWeight.w800, tabular: true),
+                    ),
+                    if (_draftSelected.isEmpty)
+                      Text(
+                        'Select at least 1 file',
+                        style: musicStyle(color: const Color(0xFFFF6B4A), size: 11, weight: FontWeight.w700),
+                      ),
+                  ],
+                ),
               ),
-              const Spacer(),
               GestureDetector(
-                onTap: () => setState(() => _draftSelected.addAll(_files.map((f) => f.index))),
-                child: Text('All', style: musicStyle(color: const Color(0xFF30D158), size: 12.5, weight: FontWeight.w800)),
-              ),
-              const SizedBox(width: 12),
-              GestureDetector(
-                onTap: () => setState(() => _draftSelected.clear()),
-                child: Text('None', style: musicStyle(color: const Color(0xBBFFFFFF), size: 12.5, weight: FontWeight.w700)),
-              ),
-              const SizedBox(width: 12),
-              GestureDetector(
-                onTap: _savingFiles
-                    ? null
+                onTap: !canApply
+                    ? () => setState(() => _filesError = 'Select at least 1 file to download.')
                     : () async {
-                        setState(() => _savingFiles = true);
+                        setState(() {
+                          _savingFiles = true;
+                          _filesError = null;
+                        });
                         final sorted = _draftSelected.toList()..sort();
-                        await EngineBridge.setSelectedFiles(widget.session.id, sorted);
-                        if (mounted) {
-                          setState(() {
-                            _savingFiles = false;
+                        final (ok, err) = await EngineBridge.setSelectedFiles(widget.session.id, sorted);
+                        if (!mounted) return;
+                        setState(() {
+                          _savingFiles = false;
+                          if (ok) {
+                            _filesError = null;
                             _filesLoaded = false;
-                          });
-                          _poll();
-                        }
+                          } else {
+                            _filesError = err.isNotEmpty ? err : 'Could not update file selection.';
+                          }
+                        });
+                        if (ok) _poll();
                       },
                 child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
-                  decoration: BoxDecoration(color: const Color(0xFFFFFFFF), borderRadius: BorderRadius.circular(999)),
+                  padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: canApply ? const Color(0xFFFFFFFF) : const Color(0x33FFFFFF),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
                   child: Text(
                     _savingFiles ? 'Saving…' : 'Apply',
-                    style: musicStyle(color: const Color(0xFF000000), size: 11.5, weight: FontWeight.w800),
+                    style: musicStyle(
+                      color: canApply ? const Color(0xFF000000) : const Color(0x88FFFFFF),
+                      size: 11.5,
+                      weight: FontWeight.w800,
+                    ),
                   ),
                 ),
               ),
             ],
           ),
-          const SizedBox(height: 10),
+          const SizedBox(height: 8),
+          LayoutBuilder(
+            builder: (_, c) => Container(
+              height: 5,
+              width: c.maxWidth,
+              decoration: BoxDecoration(color: const Color(0x2EFFFFFF), borderRadius: BorderRadius.circular(999)),
+              alignment: Alignment.centerLeft,
+              child: Container(
+                height: 5,
+                width: c.maxWidth * selFrac,
+                decoration: BoxDecoration(color: const Color(0xFF30D158), borderRadius: BorderRadius.circular(999)),
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
+          SizedBox(
+            height: 28,
+            child: ListView(
+              scrollDirection: Axis.horizontal,
+              children: [
+                _FileFilterChip('All', const Color(0xFF30D158), () {
+                  setState(() {
+                    _draftSelected.addAll(_files.map((f) => f.index));
+                    _filesError = null;
+                  });
+                }),
+                _FileFilterChip('None', const Color(0xCCFFFFFF), () {
+                  setState(() => _draftSelected.clear());
+                }),
+                _FileFilterChip('Invert', const Color(0xCCFFFFFF), () {
+                  setState(() {
+                    final next = _files
+                        .where((f) => !_draftSelected.contains(f.index))
+                        .map((f) => f.index)
+                        .toSet();
+                    _draftSelected
+                      ..clear()
+                      ..addAll(next);
+                  });
+                }),
+                for (final (label, ids) in groups)
+                  _FileFilterChip('$label (${ids.length})', const Color(0xFFFFFFFF), () {
+                    setState(() {
+                      _draftSelected
+                        ..clear()
+                        ..addAll(ids);
+                      _filesError = null;
+                    });
+                  }),
+              ],
+            ),
+          ),
+          if (_filesError != null) ...[
+            const SizedBox(height: 6),
+            Text(
+              _filesError!,
+              style: musicStyle(color: const Color(0xFFFF6B4A), size: 11.5, weight: FontWeight.w700),
+            ),
+          ],
+          const SizedBox(height: 8),
           Expanded(
             child: ListView.builder(
               itemCount: _files.length,
               itemBuilder: (_, i) {
                 final f = _files[i];
                 final checked = _draftSelected.contains(f.index);
+                final (fname, folder) = _splitPath(f.path);
+                final (badgeLbl, badgeCol) = _fileBadge(f.path);
+                final pFrac = (f.progressPct / 100.0).clamp(0.0, 1.0);
                 return GestureDetector(
                   behavior: HitTestBehavior.opaque,
                   onTap: () {
@@ -498,16 +632,22 @@ class _NowDownloadingSheetState extends State<NowDownloadingSheet> {
                         _draftSelected.remove(f.index);
                       } else {
                         _draftSelected.add(f.index);
+                        _filesError = null;
                       }
                     });
                   },
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 7),
+                  child: Container(
+                    margin: const EdgeInsets.only(bottom: 6),
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                    decoration: BoxDecoration(
+                      color: checked ? const Color(0x1EFFFFFF) : const Color(0x0BFFFFFF),
+                      borderRadius: BorderRadius.circular(12),
+                    ),
                     child: Row(
                       children: [
                         Container(
-                          width: 22,
-                          height: 22,
+                          width: 21,
+                          height: 21,
                           alignment: Alignment.center,
                           decoration: BoxDecoration(
                             color: checked ? const Color(0xFF30D158) : const Color(0x1EFFFFFF),
@@ -515,30 +655,79 @@ class _NowDownloadingSheetState extends State<NowDownloadingSheet> {
                             border: Border.all(color: checked ? const Color(0xFF30D158) : const Color(0x55FFFFFF)),
                           ),
                           child: checked
-                              ? const AMGlyph(AMIcon.check, size: 13, color: Color(0xFF000000), strokeWidth: 2.6)
+                              ? const AMGlyph(AMIcon.check, size: 12.5, color: Color(0xFF000000), strokeWidth: 2.6)
                               : null,
                         ),
-                        const SizedBox(width: 10),
+                        const SizedBox(width: 8),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: badgeCol.withValues(alpha: 0.22),
+                            borderRadius: BorderRadius.circular(5),
+                          ),
+                          child: Text(
+                            badgeLbl,
+                            style: musicStyle(color: badgeCol, size: 9.5, weight: FontWeight.w800),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
                         Expanded(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
-                                f.path,
+                                fname,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: musicStyle(
                                   color: checked ? const Color(0xFFFFFFFF) : const Color(0x88FFFFFF),
                                   size: 13,
-                                  weight: FontWeight.w600,
+                                  weight: FontWeight.w700,
                                 ),
                               ),
-                              Text(
-                                '${fmtSize(f.length)} · ${f.progressPct.round()}%',
-                                style: musicStyle(color: const Color(0x99FFFFFF), size: 11, tabular: true),
+                              if (folder.isNotEmpty)
+                                Text(
+                                  folder,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: musicStyle(color: const Color(0x77FFFFFF), size: 10.5),
+                                ),
+                              const SizedBox(height: 4),
+                              LayoutBuilder(
+                                builder: (_, c) => Container(
+                                  height: 3,
+                                  width: c.maxWidth,
+                                  decoration: BoxDecoration(
+                                    color: const Color(0x26FFFFFF),
+                                    borderRadius: BorderRadius.circular(999),
+                                  ),
+                                  alignment: Alignment.centerLeft,
+                                  child: Container(
+                                    height: 3,
+                                    width: c.maxWidth * pFrac,
+                                    decoration: BoxDecoration(
+                                      color: checked ? const Color(0xFF30D158) : const Color(0x55FFFFFF),
+                                      borderRadius: BorderRadius.circular(999),
+                                    ),
+                                  ),
+                                ),
                               ),
                             ],
                           ),
+                        ),
+                        const SizedBox(width: 8),
+                        Column(
+                          crossAxisAlignment: CrossAxisAlignment.end,
+                          children: [
+                            Text(
+                              fmtSize(f.length),
+                              style: musicStyle(color: const Color(0xEEFFFFFF), size: 11.5, weight: FontWeight.w700, tabular: true),
+                            ),
+                            Text(
+                              '${f.progressPct.round()}%',
+                              style: musicStyle(color: const Color(0x88FFFFFF), size: 10.5, tabular: true),
+                            ),
+                          ],
                         ),
                       ],
                     ),
@@ -548,6 +737,36 @@ class _NowDownloadingSheetState extends State<NowDownloadingSheet> {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _FileFilterChip extends StatelessWidget {
+  final String label;
+  final Color color;
+  final VoidCallback onTap;
+  const _FileFilterChip(this.label, this.color, this.onTap);
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      onTap: () {
+        HapticFeedback.selectionClick();
+        onTap();
+      },
+      child: Container(
+        margin: const EdgeInsets.only(right: 6),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: const Color(0x22FFFFFF),
+          borderRadius: BorderRadius.circular(999),
+        ),
+        child: Text(
+          label,
+          style: musicStyle(color: color, size: 11, weight: FontWeight.w800),
+        ),
       ),
     );
   }

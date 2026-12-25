@@ -32,7 +32,7 @@ use rawtorrent_core::{
     TorrentSource,
 };
 use sounds::SoundKind;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -125,11 +125,15 @@ struct DesktopApp {
     discover_academic_matches: usize,
     discover_archive_total: usize,
     discover_archive_loaded: usize,
+    discover_detected_intent: discover::QueryIntent,
+    discover_confirm_item: Option<discover::DiscoverItem>,
     discover_searching: bool,
     discover_error: Option<String>,
     discover_downloading: Arc<Mutex<HashSet<String>>>,
     discover_pending_toast: Arc<Mutex<Option<(String, bool)>>>,
-    pending_file_pick: Arc<Mutex<Option<usize>>>,
+    pending_file_pick: Arc<Mutex<VecDeque<usize>>>,
+    pending_add_results: Arc<Mutex<VecDeque<Result<usize, String>>>>,
+    resolving_magnets: usize,
     file_picker_modal: Option<(usize, String, Vec<TorrentFileEntry>, HashSet<usize>)>,
     files_list: Vec<TorrentFileEntry>,
     files_draft: HashSet<usize>,
@@ -297,11 +301,15 @@ impl DesktopApp {
             discover_academic_matches: 0,
             discover_archive_total: 0,
             discover_archive_loaded: 0,
+            discover_detected_intent: discover::QueryIntent::General,
+            discover_confirm_item: None,
             discover_searching: false,
             discover_error: None,
             discover_downloading: Arc::new(Mutex::new(HashSet::new())),
             discover_pending_toast: Arc::new(Mutex::new(None)),
-            pending_file_pick: Arc::new(Mutex::new(None)),
+            pending_file_pick: Arc::new(Mutex::new(VecDeque::new())),
+            pending_add_results: Arc::new(Mutex::new(VecDeque::new())),
+            resolving_magnets: 0,
             file_picker_modal: None,
             files_list: Vec::new(),
             files_draft: HashSet::new(),
@@ -442,15 +450,40 @@ impl DesktopApp {
             }
         }
 
+        // Drain non-blocking add_magnet / URL results completed on the tokio pool!
+        loop {
+            let next_add = self
+                .pending_add_results
+                .lock()
+                .ok()
+                .and_then(|mut g| g.pop_front());
+            let Some(res) = next_add else {
+                break;
+            };
+            self.resolving_magnets = self.resolving_magnets.saturating_sub(1);
+            match res {
+                Ok(id) => {
+                    self.selected_id = Some(id);
+                    if let Ok(mut g) = self.pending_file_pick.lock() {
+                        g.push_back(id);
+                    }
+                    sounds::play(SoundKind::Add, self.sound_enabled);
+                    self.show_toast("Added to Downloads", false);
+                    self.last_detail_poll = Instant::now() - Duration::from_secs(5);
+                }
+                Err(msg) => {
+                    sounds::play(SoundKind::Error, self.sound_enabled);
+                    self.show_toast(msg, true);
+                }
+            }
+        }
+
         // Auto-open File Selector modal when a newly added multi-file torrent gets metadata!
         if self.file_picker_modal.is_none() {
-            let pending = self.pending_file_pick.lock().ok().and_then(|g| *g);
-            if let Some(pid) = pending {
-                if let Ok(files) = eng.list_files(pid) {
-                    if !files.is_empty() {
-                        if let Ok(mut g) = self.pending_file_pick.lock() {
-                            *g = None;
-                        }
+            let next_pid = self.pending_file_pick.lock().ok().and_then(|mut g| g.pop_front());
+            if let Some(pid) = next_pid {
+                match eng.list_files(pid) {
+                    Ok(files) if !files.is_empty() => {
                         if files.len() > 1 {
                             let tname = snap
                                 .sessions
@@ -460,6 +493,12 @@ impl DesktopApp {
                                 .unwrap_or_else(|| "Multi-file Download".to_string());
                             let sel: HashSet<usize> = files.iter().map(|f| f.index).collect();
                             self.file_picker_modal = Some((pid, tname, files, sel));
+                        }
+                    }
+                    _ => {
+                        // Metadata not ready yet — put it back at the tail so we check next tick.
+                        if let Ok(mut g) = self.pending_file_pick.lock() {
+                            g.push_back(pid);
                         }
                     }
                 }
@@ -564,29 +603,28 @@ impl DesktopApp {
             self.show_toast("Engine is still starting…", true);
             return;
         };
-        let res = self.rt.block_on(eng.add_torrent(AddTorrentParams {
-            source: TorrentSource::Magnet(trimmed),
-            selected_files: None,
-            overwrite: true,
-            label: None,
-        }));
-        match res {
-            Ok(h) => {
-                self.magnet_input.clear();
-                self.show_add_modal = false;
-                self.selected_id = Some(h.id());
-                if let Ok(mut g) = self.pending_file_pick.lock() {
-                    *g = Some(h.id());
-                }
-                sounds::play(SoundKind::Add, self.sound_enabled);
-                self.show_toast("Added to Downloads", false);
-                self.last_detail_poll = Instant::now() - Duration::from_secs(5);
-                self.poll_engine();
+        let eng_clone = eng.clone();
+        let results_slot = self.pending_add_results.clone();
+        self.magnet_input.clear();
+        self.show_add_modal = false;
+        self.resolving_magnets += 1;
+        sounds::play(SoundKind::Click, self.sound_enabled);
+        self.show_toast("Resolving torrent metadata in background…", false);
+        self.rt.spawn(async move {
+            let res = eng_clone
+                .add_torrent(AddTorrentParams {
+                    source: TorrentSource::Magnet(trimmed),
+                    selected_files: None,
+                    overwrite: true,
+                    label: None,
+                })
+                .await
+                .map(|h| h.id())
+                .map_err(|e| format!("Add failed: {e:#}"));
+            if let Ok(mut g) = results_slot.lock() {
+                g.push_back(res);
             }
-            Err(err) => {
-                self.show_toast(format!("Add failed: {err:#}"), true);
-            }
-        }
+        });
     }
 
     fn open_torrent_file(&mut self, cx: &mut Context<Self>) {
@@ -655,7 +693,7 @@ impl DesktopApp {
                         view.show_add_modal = false;
                         view.selected_id = Some(id);
                         if let Ok(mut g) = view.pending_file_pick.lock() {
-                            *g = Some(id);
+                            g.push_back(id);
                         }
                         sounds::play(SoundKind::Add, sound_enabled);
                         view.show_toast("Added .torrent to Downloads", false);
@@ -879,6 +917,7 @@ impl DesktopApp {
                         self.discover_academic_matches = batch.academic_matches;
                         self.discover_archive_total = batch.archive_total;
                         self.discover_archive_loaded = batch.archive_loaded;
+                        self.discover_detected_intent = batch.detected_intent;
                         self.discover_shown = batch.items;
                         discover::sort_items(&mut self.discover_shown, self.discover_sort);
                     }
@@ -963,7 +1002,7 @@ impl DesktopApp {
                         {
                             Ok(h) => {
                                 if let Ok(mut p) = pick_slot.lock() {
-                                    *p = Some(h.id());
+                                    p.push_back(h.id());
                                 }
                                 (format!("Started: {title}"), false)
                             }
@@ -1256,7 +1295,39 @@ impl DesktopApp {
                                             .text_color(p.text_tertiary)
                                             .truncate()
                                             .child(meta),
-                                    ),
+                                    )
+                                    .when(!item.format_tags.is_empty() || !item.warnings.is_empty(), |c| {
+                                        let mut badges = div().flex().flex_wrap().gap_1p5().pt_1();
+                                        for tag in &item.format_tags {
+                                            badges = badges.child(
+                                                div()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_md()
+                                                    .bg(p.grouped_bg)
+                                                    .border_1()
+                                                    .border_color(p.hairline)
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(p.text_secondary)
+                                                    .child(tag.clone()),
+                                            );
+                                        }
+                                        for warn in &item.warnings {
+                                            badges = badges.child(
+                                                div()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_md()
+                                                    .bg(rgba(0xFF9F0A24))
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(rgb(0xFF9F0A))
+                                                    .child(format!("⚠ {warn}")),
+                                            );
+                                        }
+                                        c.child(badges)
+                                    }),
                             )
                             .child(
                                 div()
@@ -1266,14 +1337,32 @@ impl DesktopApp {
                                     .px_4()
                                     .py_2()
                                     .rounded_full()
-                                    .bg(if busy { p.fill } else { p.accent })
+                                    .bg(if busy {
+                                        p.fill
+                                    } else if !item.warnings.is_empty() {
+                                        rgb(0xFF9F0A).into()
+                                    } else {
+                                        p.accent
+                                    })
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::EXTRA_BOLD)
                                     .text_color(if busy { p.text_secondary } else { rgb(0xFFFFFF).into() })
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.download_discover_item(item_clone.clone(), cx);
+                                        if item_clone.warnings.is_empty() {
+                                            this.download_discover_item(item_clone.clone(), cx);
+                                        } else {
+                                            sounds::play(SoundKind::Error, this.sound_enabled);
+                                            this.discover_confirm_item = Some(item_clone.clone());
+                                            cx.notify();
+                                        }
                                     }))
-                                    .child(if busy { "Adding…" } else { "Get" }),
+                                    .child(if busy {
+                                        "Adding…"
+                                    } else if !item.warnings.is_empty() {
+                                        "Check & Get"
+                                    } else {
+                                        "Get"
+                                    }),
                             ),
                     )
                     .when(expanded, |d| {
@@ -1308,9 +1397,10 @@ impl DesktopApp {
             "Featured Open-Source, LLMs & ISOs".to_string()
         } else {
             format!(
-                "{} Academic + {} Archive matches ({} shown)",
+                "{} Academic + {} Archive · Detected: {} ({} shown)",
                 self.discover_academic_matches,
                 self.discover_archive_total,
+                self.discover_detected_intent.label(),
                 self.discover_shown.len()
             )
         };
@@ -1411,6 +1501,83 @@ impl DesktopApp {
             )
             .child(cat_row)
             .child(sort_row)
+            .when_some(self.discover_confirm_item.clone(), |d, warn_item| {
+                let warn_list = warn_item.warnings.join(" · ");
+                let warn_title = warn_item.title.clone();
+                let proceed_item = warn_item.clone();
+                d.child(
+                    div()
+                        .p_4()
+                        .rounded_xl()
+                        .bg(rgba(0xFF9F0A1A))
+                        .border_1()
+                        .border_color(rgb(0xFF9F0A))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                        .text_color(rgb(0xFF9F0A))
+                                        .child(format!("⚠ Pre-download check flagged \"{warn_title}\"")),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_secondary)
+                                        .child(warn_list),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .id("disc-warn-cancel")
+                                        .cursor_pointer()
+                                        .px_3()
+                                        .py_1p5()
+                                        .rounded_full()
+                                        .bg(p.fill)
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(p.text)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.discover_confirm_item = None;
+                                            cx.notify();
+                                        }))
+                                        .child("Cancel"),
+                                )
+                                .child(
+                                    div()
+                                        .id("disc-warn-proceed")
+                                        .cursor_pointer()
+                                        .px_3()
+                                        .py_1p5()
+                                        .rounded_full()
+                                        .bg(rgb(0xFF9F0A))
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                        .text_color(rgb(0x000000))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.discover_confirm_item = None;
+                                            this.download_discover_item(proceed_item.clone(), cx);
+                                        }))
+                                        .child("Download Anyway"),
+                                ),
+                        ),
+                )
+            })
             .when_some(self.discover_error.clone(), |d, err| {
                 d.child(
                     div()
@@ -2491,25 +2658,50 @@ impl DesktopApp {
 
         let total = self.files_list.len();
         let selected_count = self.files_draft.len();
+        let total_bytes: u64 = self.files_list.iter().map(|f| f.length).sum();
+        let selected_bytes: u64 = self
+            .files_list
+            .iter()
+            .filter(|f| self.files_draft.contains(&f.index))
+            .map(|f| f.length)
+            .sum();
+        let sel_frac = if total_bytes > 0 {
+            (selected_bytes as f32 / total_bytes as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let all_indices: Vec<usize> = self.files_list.iter().map(|f| f.index).collect();
+        let video_idx: Vec<usize> = file_indices_for_group(&self.files_list, "video");
+        let audio_idx: Vec<usize> = file_indices_for_group(&self.files_list, "audio");
+        let docs_idx: Vec<usize> = file_indices_for_group(&self.files_list, "docs");
+        let data_idx: Vec<usize> = file_indices_for_group(&self.files_list, "data");
 
-        let mut rows = div().flex().flex_col().gap_1();
+        let mut rows = div()
+            .id("live-subfiles-scroll")
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .max_h(px(360.))
+            .overflow_y_scroll();
         for f in &self.files_list {
             let idx = f.index;
             let checked = self.files_draft.contains(&idx);
             let pct = if f.length > 0 {
-                ((f.downloaded_bytes as f64 * 100.0) / f.length as f64).clamp(0.0, 100.0)
+                ((f.downloaded_bytes as f64 * 100.0) / f.length as f64).clamp(0.0, 100.0) as f32
             } else {
                 0.0
             };
+            let (fname, folder) = split_file_path(&f.path);
+            let (badge_lbl, badge_col) = file_type_badge(&f.path);
             rows = rows.child(
                 div()
                     .id(SharedString::from(format!("subfile-{idx}")))
                     .cursor_pointer()
-                    .p_2()
-                    .rounded_lg()
-                    .bg(if checked { p.fill } else { rgba(0x00000000).into() })
-                    .hover(|s| s.bg(p.fill))
+                    .p_2p5()
+                    .rounded_xl()
+                    .bg(if checked { p.fill } else { p.grouped_bg })
+                    .border_1()
+                    .border_color(if checked { p.hairline } else { rgba(0x00000000).into() })
                     .flex()
                     .items_center()
                     .gap_3()
@@ -2540,24 +2732,168 @@ impl DesktopApp {
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .bg(rgba(0x8E8E9322))
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                            .text_color(badge_col)
+                            .child(badge_lbl),
+                    )
+                    .child(
+                        div()
                             .flex_1()
                             .min_w(px(0.))
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(if checked { p.text } else { p.text_secondary })
-                            .truncate()
-                            .child(f.path.clone()),
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(if checked { p.text } else { p.text_secondary })
+                                    .truncate()
+                                    .child(fname),
+                            )
+                            .when(!folder.is_empty(), |c| {
+                                c.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_tertiary)
+                                        .truncate()
+                                        .child(folder),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(3.))
+                                    .rounded_full()
+                                    .bg(p.hairline)
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(gpui::relative(pct / 100.0))
+                                            .rounded_full()
+                                            .bg(if checked { p.green } else { p.text_tertiary }),
+                                    ),
+                            ),
                     )
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_xs()
-                            .text_color(p.text_secondary)
-                            .child(format!("{} · {:.0}%", fmt_size(f.length), pct)),
+                            .flex()
+                            .flex_col()
+                            .items_end()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(p.text)
+                                    .child(fmt_size(f.length)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_tertiary)
+                                    .child(format!("{pct:.0}%")),
+                            ),
                     ),
             );
         }
 
+        let mut filters = div().flex().flex_wrap().gap_1p5();
+        filters = filters
+            .child(
+                div()
+                    .id("files-all")
+                    .cursor_pointer()
+                    .px_3()
+                    .py_1()
+                    .rounded_full()
+                    .bg(p.fill)
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(p.green)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.files_draft = all_indices.iter().copied().collect();
+                        cx.notify();
+                    }))
+                    .child("All"),
+            )
+            .child(
+                div()
+                    .id("files-none")
+                    .cursor_pointer()
+                    .px_3()
+                    .py_1()
+                    .rounded_full()
+                    .bg(p.fill)
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(p.text_secondary)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.files_draft.clear();
+                        cx.notify();
+                    }))
+                    .child("None"),
+            )
+            .child(
+                div()
+                    .id("files-invert")
+                    .cursor_pointer()
+                    .px_3()
+                    .py_1()
+                    .rounded_full()
+                    .bg(p.fill)
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(p.text_secondary)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let next: HashSet<usize> = this
+                            .files_list
+                            .iter()
+                            .filter(|f| !this.files_draft.contains(&f.index))
+                            .map(|f| f.index)
+                            .collect();
+                        this.files_draft = next;
+                        cx.notify();
+                    }))
+                    .child("Invert"),
+            );
+        for (lbl, group, id_s) in [
+            ("Video", video_idx, "files-g-vid"),
+            ("Audio", audio_idx, "files-g-aud"),
+            ("Docs", docs_idx, "files-g-doc"),
+            ("Models/Data", data_idx, "files-g-dat"),
+        ] {
+            if !group.is_empty() {
+                let g_clone = group.clone();
+                filters = filters.child(
+                    div()
+                        .id(id_s)
+                        .cursor_pointer()
+                        .px_3()
+                        .py_1()
+                        .rounded_full()
+                        .bg(p.grouped_bg)
+                        .border_1()
+                        .border_color(p.hairline)
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(p.text)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.files_draft = g_clone.iter().copied().collect();
+                            cx.notify();
+                        }))
+                        .child(format!("{lbl} ({})", group.len())),
+                );
+            }
+        }
+
+        let can_apply = selected_count > 0;
         div()
             .w_full()
             .p_4()
@@ -2572,61 +2908,50 @@ impl DesktopApp {
                 div()
                     .flex()
                     .items_center()
+                    .justify_between()
                     .gap_2()
                     .child(
                         div()
-                            .flex_1()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(p.text)
-                            .child(format!("{selected_count} / {total} sub-files selected")),
-                    )
-                    .child(
-                        div()
-                            .id("files-all")
-                            .cursor_pointer()
-                            .px_3()
-                            .py_1()
-                            .rounded_full()
-                            .bg(p.fill)
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(p.green)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.files_draft = all_indices.iter().copied().collect();
-                                cx.notify();
-                            }))
-                            .child("All"),
-                    )
-                    .child(
-                        div()
-                            .id("files-none")
-                            .cursor_pointer()
-                            .px_3()
-                            .py_1()
-                            .rounded_full()
-                            .bg(p.fill)
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(p.text_secondary)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.files_draft.clear();
-                                cx.notify();
-                            }))
-                            .child("None"),
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                    .text_color(p.text)
+                                    .child(format!(
+                                        "{selected_count} of {total} files · {} / {}",
+                                        fmt_size(selected_bytes),
+                                        fmt_size(total_bytes)
+                                    )),
+                            )
+                            .when(!can_apply, |c| {
+                                c.child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(p.accent)
+                                        .child("Select at least 1 file to continue"),
+                                )
+                            }),
                     )
                     .child(
                         div()
                             .id("files-apply")
                             .cursor_pointer()
                             .px_4()
-                            .py_1()
+                            .py_1p5()
                             .rounded_full()
-                            .bg(p.accent)
+                            .bg(if can_apply { p.accent } else { p.fill })
                             .text_xs()
                             .font_weight(gpui::FontWeight::EXTRA_BOLD)
-                            .text_color(rgb(0xFFFFFF))
+                            .text_color(if can_apply { rgb(0xFFFFFF).into() } else { p.text_tertiary })
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.files_draft.is_empty() {
+                                    this.show_toast("Select at least 1 file to download.", true);
+                                    return;
+                                }
                                 let chosen: Vec<usize> = this.files_draft.iter().copied().collect();
                                 let eng_opt = this.engine.lock().ok().and_then(|g| g.clone());
                                 let toast_slot = this.discover_pending_toast.clone();
@@ -2646,9 +2971,24 @@ impl DesktopApp {
                                 }
                                 cx.notify();
                             }))
-                            .child("Apply"),
+                            .child("Apply Selection"),
                     ),
             )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(6.))
+                    .rounded_full()
+                    .bg(p.fill)
+                    .child(
+                        div()
+                            .h_full()
+                            .w(gpui::relative(sel_frac))
+                            .rounded_full()
+                            .bg(p.accent),
+                    ),
+            )
+            .child(filters)
             .child(rows)
     }
 
@@ -4442,22 +4782,45 @@ impl Render for DesktopApp {
             })
             .when_some(self.file_picker_modal.clone(), |d, (tid, tname, files, sel)| {
                 let all_idx: Vec<usize> = files.iter().map(|f| f.index).collect();
-                let mut rows = div().id("fp-modal-list").flex().flex_col().gap_1().max_h(px(280.)).overflow_y_scroll();
+                let total_bytes: u64 = files.iter().map(|f| f.length).sum();
+                let selected_bytes: u64 = files
+                    .iter()
+                    .filter(|f| sel.contains(&f.index))
+                    .map(|f| f.length)
+                    .sum();
+                let sel_frac = if total_bytes > 0 {
+                    (selected_bytes as f32 / total_bytes as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let video_idx = file_indices_for_group(&files, "video");
+                let audio_idx = file_indices_for_group(&files, "audio");
+                let docs_idx = file_indices_for_group(&files, "docs");
+                let data_idx = file_indices_for_group(&files, "data");
+                let mut rows = div()
+                    .id("fp-modal-list")
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .max_h(px(320.))
+                    .overflow_y_scroll();
                 for f in &files {
                     let fidx = f.index;
                     let checked = sel.contains(&fidx);
+                    let (fname, folder) = split_file_path(&f.path);
+                    let (badge_lbl, badge_col) = file_type_badge(&f.path);
                     rows = rows.child(
                         div()
                             .id(SharedString::from(format!("fp-row-{fidx}")))
                             .cursor_pointer()
-                            .p_2()
-                            .rounded_lg()
-                            .bg(if checked { p.fill } else { rgba(0x00000000).into() })
-                            .hover(|s| s.bg(p.fill))
+                            .p_2p5()
+                            .rounded_xl()
+                            .bg(if checked { p.fill } else { p.grouped_bg })
                             .flex()
                             .items_center()
                             .gap_3()
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                sounds::play(SoundKind::Click, this.sound_enabled);
                                 if let Some((_, _, _, ref mut set)) = this.file_picker_modal {
                                     if set.contains(&fidx) {
                                         set.remove(&fidx);
@@ -4469,7 +4832,7 @@ impl Render for DesktopApp {
                             }))
                             .child(
                                 div()
-                                    .size(px(18.))
+                                    .size(px(20.))
                                     .flex_shrink_0()
                                     .rounded_md()
                                     .bg(if checked { p.green } else { p.card })
@@ -4485,18 +4848,46 @@ impl Render for DesktopApp {
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .bg(rgba(0x8E8E9322))
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                    .text_color(badge_col)
+                                    .child(badge_lbl),
+                            )
+                            .child(
+                                div()
                                     .flex_1()
                                     .min_w(px(0.))
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(if checked { p.text } else { p.text_secondary })
-                                    .truncate()
-                                    .child(f.path.clone()),
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(if checked { p.text } else { p.text_secondary })
+                                            .truncate()
+                                            .child(fname),
+                                    )
+                                    .when(!folder.is_empty(), |c| {
+                                        c.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.text_tertiary)
+                                                .truncate()
+                                                .child(folder),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
                                     .flex_shrink_0()
                                     .text_xs()
+                                    .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(p.text_secondary)
                                     .child(fmt_size(f.length)),
                             ),
@@ -4504,19 +4895,115 @@ impl Render for DesktopApp {
                 }
                 let chosen_count = sel.len();
                 let total_count = files.len();
+                let can_apply = chosen_count > 0;
+                let mut filter_bar = div().flex().flex_wrap().gap_1p5();
+                filter_bar = filter_bar
+                    .child(
+                        div()
+                            .id("fp-all")
+                            .cursor_pointer()
+                            .px_3()
+                            .py_1()
+                            .rounded_full()
+                            .bg(p.fill)
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(p.green)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some((_, _, _, ref mut set)) = this.file_picker_modal {
+                                    *set = all_idx.iter().copied().collect();
+                                }
+                                cx.notify();
+                            }))
+                            .child("All"),
+                    )
+                    .child(
+                        div()
+                            .id("fp-none")
+                            .cursor_pointer()
+                            .px_3()
+                            .py_1()
+                            .rounded_full()
+                            .bg(p.fill)
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(p.text_secondary)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some((_, _, _, ref mut set)) = this.file_picker_modal {
+                                    set.clear();
+                                }
+                                cx.notify();
+                            }))
+                            .child("None"),
+                    )
+                    .child(
+                        div()
+                            .id("fp-invert")
+                            .cursor_pointer()
+                            .px_3()
+                            .py_1()
+                            .rounded_full()
+                            .bg(p.fill)
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(p.text_secondary)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some((_, _, ref list, ref mut set)) = this.file_picker_modal {
+                                    let next: HashSet<usize> = list
+                                        .iter()
+                                        .filter(|f| !set.contains(&f.index))
+                                        .map(|f| f.index)
+                                        .collect();
+                                    *set = next;
+                                }
+                                cx.notify();
+                            }))
+                            .child("Invert"),
+                    );
+                for (lbl, grp, id_s) in [
+                    ("Video", video_idx, "fp-g-vid"),
+                    ("Audio", audio_idx, "fp-g-aud"),
+                    ("Docs", docs_idx, "fp-g-doc"),
+                    ("Models/Data", data_idx, "fp-g-dat"),
+                ] {
+                    if !grp.is_empty() {
+                        let g_clone = grp.clone();
+                        filter_bar = filter_bar.child(
+                            div()
+                                .id(id_s)
+                                .cursor_pointer()
+                                .px_3()
+                                .py_1()
+                                .rounded_full()
+                                .bg(p.grouped_bg)
+                                .border_1()
+                                .border_color(p.hairline)
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(p.text)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some((_, _, _, ref mut set)) = this.file_picker_modal {
+                                        *set = g_clone.iter().copied().collect();
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(format!("{lbl} ({})", grp.len())),
+                        );
+                    }
+                }
                 d.child(
                     div()
                         .id("fp-modal-backdrop")
                         .absolute()
                         .inset_0()
-                        .bg(rgba(0x00000099))
+                        .bg(rgba(0x000000AA))
                         .flex()
                         .items_center()
                         .justify_center()
                         .p_6()
                         .child(
                             div()
-                                .w(px(540.))
+                                .w(px(620.))
                                 .p_5()
                                 .rounded_2xl()
                                 .bg(p.card)
@@ -4525,31 +5012,63 @@ impl Render for DesktopApp {
                                 .shadow_lg()
                                 .flex()
                                 .flex_col()
-                                .gap_4()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_lg()
+                                                .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                                .text_color(p.text)
+                                                .child("Choose Sub-Files to Download"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.text_secondary)
+                                                .truncate()
+                                                .child(format!(
+                                                    "{tname} · {chosen_count} of {total_count} files · {} / {}",
+                                                    fmt_size(selected_bytes),
+                                                    fmt_size(total_bytes)
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(6.))
+                                        .rounded_full()
+                                        .bg(p.fill)
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(gpui::relative(sel_frac))
+                                                .rounded_full()
+                                                .bg(p.accent),
+                                        ),
+                                )
+                                .child(filter_bar)
+                                .child(rows)
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
                                         .justify_between()
+                                        .gap_2()
                                         .child(
                                             div()
-                                                .flex()
-                                                .flex_col()
-                                                .min_w(px(0.))
-                                                .child(
-                                                    div()
-                                                        .text_base()
-                                                        .font_weight(gpui::FontWeight::EXTRA_BOLD)
-                                                        .text_color(p.text)
-                                                        .child("Choose Sub-Files to Download"),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(p.text_secondary)
-                                                        .truncate()
-                                                        .child(format!("{tname} · {chosen_count} / {total_count} selected")),
-                                                ),
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(if can_apply { p.text_tertiary } else { p.accent })
+                                                .child(if can_apply {
+                                                    format!("Will download {}", fmt_size(selected_bytes))
+                                                } else {
+                                                    "Select at least 1 file".to_string()
+                                                }),
                                         )
                                         .child(
                                             div()
@@ -4557,101 +5076,66 @@ impl Render for DesktopApp {
                                                 .gap_2()
                                                 .child(
                                                     div()
-                                                        .id("fp-all")
+                                                        .id("fp-cancel")
                                                         .cursor_pointer()
-                                                        .px_3()
-                                                        .py_1()
-                                                        .rounded_full()
+                                                        .px_4()
+                                                        .py_2()
+                                                        .rounded_xl()
                                                         .bg(p.fill)
                                                         .text_xs()
                                                         .font_weight(gpui::FontWeight::BOLD)
-                                                        .text_color(p.green)
-                                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                                            if let Some((_, _, _, ref mut set)) = this.file_picker_modal {
-                                                                *set = all_idx.iter().copied().collect();
-                                                            }
+                                                        .text_color(p.text)
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.file_picker_modal = None;
                                                             cx.notify();
                                                         }))
-                                                        .child("All"),
+                                                        .child("Keep All"),
                                                 )
                                                 .child(
                                                     div()
-                                                        .id("fp-none")
+                                                        .id("fp-apply")
                                                         .cursor_pointer()
-                                                        .px_3()
-                                                        .py_1()
-                                                        .rounded_full()
-                                                        .bg(p.fill)
+                                                        .px_4()
+                                                        .py_2()
+                                                        .rounded_xl()
+                                                        .bg(if can_apply { p.accent } else { p.fill })
                                                         .text_xs()
-                                                        .font_weight(gpui::FontWeight::BOLD)
-                                                        .text_color(p.text_secondary)
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            if let Some((_, _, _, ref mut set)) = this.file_picker_modal {
-                                                                set.clear();
+                                                        .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                                        .text_color(if can_apply {
+                                                            rgb(0xFFFFFF).into()
+                                                        } else {
+                                                            p.text_tertiary
+                                                        })
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            if let Some((_, _, _, ref set)) = this.file_picker_modal {
+                                                                if set.is_empty() {
+                                                                    this.show_toast("Select at least 1 file to download.", true);
+                                                                    return;
+                                                                }
+                                                            }
+                                                            if let Some((id, _, _, set)) = this.file_picker_modal.take() {
+                                                                let chosen: Vec<usize> = set.into_iter().collect();
+                                                                let eng_opt = this.engine.lock().ok().and_then(|g| g.clone());
+                                                                let toast_slot = this.discover_pending_toast.clone();
+                                                                let count = chosen.len();
+                                                                if let Some(eng) = eng_opt {
+                                                                    this.rt.spawn(async move {
+                                                                        let outcome = match eng.set_selected_files(id, chosen).await {
+                                                                            Ok(()) => (format!("Downloading {count} selected file(s)"), false),
+                                                                            Err(e) => (format!("File selection failed: {e:#}"), true),
+                                                                        };
+                                                                        if let Ok(mut t) = toast_slot.lock() {
+                                                                            *t = Some(outcome);
+                                                                        }
+                                                                    });
+                                                                    let _ = tid;
+                                                                    this.files_loaded_for = None;
+                                                                }
                                                             }
                                                             cx.notify();
                                                         }))
-                                                        .child("None"),
+                                                        .child("Download Selected"),
                                                 ),
-                                        ),
-                                )
-                                .child(rows)
-                                .child(
-                                    div()
-                                        .flex()
-                                        .justify_end()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .id("fp-cancel")
-                                                .cursor_pointer()
-                                                .px_4()
-                                                .py_2()
-                                                .rounded_xl()
-                                                .bg(p.fill)
-                                                .text_xs()
-                                                .font_weight(gpui::FontWeight::BOLD)
-                                                .text_color(p.text)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.file_picker_modal = None;
-                                                    cx.notify();
-                                                }))
-                                                .child("Download All"),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("fp-apply")
-                                                .cursor_pointer()
-                                                .px_4()
-                                                .py_2()
-                                                .rounded_xl()
-                                                .bg(p.accent)
-                                                .text_xs()
-                                                .font_weight(gpui::FontWeight::EXTRA_BOLD)
-                                                .text_color(rgb(0xFFFFFF))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if let Some((id, _, _, set)) = this.file_picker_modal.take() {
-                                                        let chosen: Vec<usize> = set.into_iter().collect();
-                                                        let eng_opt = this.engine.lock().ok().and_then(|g| g.clone());
-                                                        let toast_slot = this.discover_pending_toast.clone();
-                                                        let count = chosen.len();
-                                                        if let Some(eng) = eng_opt {
-                                                            this.rt.spawn(async move {
-                                                                let outcome = match eng.set_selected_files(id, chosen).await {
-                                                                    Ok(()) => (format!("Downloading {count} selected file(s)"), false),
-                                                                    Err(e) => (format!("File selection failed: {e:#}"), true),
-                                                                };
-                                                                if let Ok(mut t) = toast_slot.lock() {
-                                                                    *t = Some(outcome);
-                                                                }
-                                                            });
-                                                            let _ = tid;
-                                                            this.files_loaded_for = None;
-                                                        }
-                                                    }
-                                                    cx.notify();
-                                                }))
-                                                .child("Download Selected"),
                                         ),
                                 ),
                         ),
@@ -4785,6 +5269,54 @@ impl Render for DesktopApp {
                 )
             })
             .into_any_element()
+    }
+}
+
+fn split_file_path(raw: &str) -> (String, String) {
+    let norm = raw.replace('\\', "/");
+    if let Some(pos) = norm.rfind('/') {
+        let name = norm[pos + 1..].to_string();
+        let dir = norm[..pos].to_string();
+        (if name.is_empty() { norm } else { name }, dir)
+    } else {
+        (norm, String::new())
+    }
+}
+
+fn file_ext_lower(raw: &str) -> String {
+    let norm = raw.replace('\\', "/");
+    let name = norm.rsplit('/').next().unwrap_or(&norm);
+    name.rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn file_group_of(raw: &str) -> &'static str {
+    match file_ext_lower(raw).as_str() {
+        "mp4" | "mkv" | "avi" | "mov" | "webm" | "wmv" | "m4v" => "video",
+        "mp3" | "flac" | "wav" | "aac" | "ogg" | "m4a" | "opus" => "audio",
+        "pdf" | "epub" | "txt" | "md" | "docx" | "doc" | "mobi" | "djvu" | "nfo" => "docs",
+        "gguf" | "safetensors" | "bin" | "pt" | "pth" | "onnx" | "parquet" | "csv" | "jsonl"
+        | "json" | "tar" | "gz" | "zip" | "7z" | "iso" => "data",
+        _ => "other",
+    }
+}
+
+fn file_indices_for_group(files: &[TorrentFileEntry], group: &str) -> Vec<usize> {
+    files
+        .iter()
+        .filter(|f| file_group_of(&f.path) == group)
+        .map(|f| f.index)
+        .collect()
+}
+
+fn file_type_badge(raw: &str) -> (&'static str, gpui::Hsla) {
+    match file_group_of(raw) {
+        "video" => ("VID", rgb(0xFA243C).into()),
+        "audio" => ("AUD", rgb(0xFF9F0A).into()),
+        "docs" => ("DOC", rgb(0x0A84FF).into()),
+        "data" => ("DAT", rgb(0x30D158).into()),
+        _ => ("FILE", rgb(0x8E8E93).into()),
     }
 }
 

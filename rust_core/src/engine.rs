@@ -386,13 +386,29 @@ impl RawTorrentEngine {
 
         let (add, source_uri_label) = match params.source {
             TorrentSource::Magnet(uri) => {
-                // Append top healthy trackers if not already present to win the first 10s.
+                // Properly decode existing tracker URLs before merging the top 10 healthy
+                // trackers so magnets from any site never get duplicate trackers or starve
+                // during the critical metadata-fetch window.
                 let enriched = if uri.starts_with("magnet:?") {
+                    let mut existing_tr: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
+                    if let Some(qs) = uri.strip_prefix("magnet:?") {
+                        for (k, v) in url::form_urlencoded::parse(qs.as_bytes()) {
+                            if k == "tr" {
+                                existing_tr.insert(v.trim().trim_end_matches('/').to_ascii_lowercase());
+                            }
+                        }
+                    }
                     let mut u = uri.clone();
-                    for tr in ranked_trackers.iter().take(6) {
-                        if !u.contains(tr) {
+                    for tr in ranked_trackers.iter().take(10) {
+                        let norm = tr.trim().trim_end_matches('/').to_ascii_lowercase();
+                        if !existing_tr.contains(&norm) {
                             u.push_str("&tr=");
-                            u.push_str(&url::form_urlencoded::byte_serialize(tr.as_bytes()).collect::<String>());
+                            u.push_str(
+                                &url::form_urlencoded::byte_serialize(tr.as_bytes())
+                                    .collect::<String>(),
+                            );
+                            existing_tr.insert(norm);
                         }
                     }
                     u
@@ -549,10 +565,31 @@ impl RawTorrentEngine {
     }
 
     /// Dynamically updates which sub-files should be downloaded for a torrent.
+    /// Rejects empty selections, strips any invalid/padding indices, persists to SQLite,
+    /// and resumes the torrent automatically if it was paused waiting for selection.
     pub async fn set_selected_files(&self, torrent_id: usize, selected: Vec<usize>) -> Result<()> {
         let handle = self.get_handle(torrent_id)?;
-        let set: std::collections::HashSet<usize> = selected.into_iter().collect();
+        let valid_indices: std::collections::HashSet<usize> = handle
+            .with_metadata(|m| {
+                m.file_infos
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, fi)| !fi.attrs.padding)
+                    .map(|(idx, _)| idx)
+                    .collect()
+            })
+            .map_err(|_| anyhow!("Torrent metadata is not ready yet — wait a moment and retry."))?;
+        let set: std::collections::HashSet<usize> = selected
+            .into_iter()
+            .filter(|i| valid_indices.contains(i))
+            .collect();
+        if set.is_empty() {
+            return Err(anyhow!("Select at least 1 file to download."));
+        }
         self.session.update_only_files(&handle, &set).await?;
+        if matches!(handle.stats().state, librqbit::TorrentStatsState::Paused) {
+            let _ = self.session.unpause(&handle).await;
+        }
         let count = set.len();
         self.push_event(
             "INFO",

@@ -1,7 +1,7 @@
 name: rawtorrent_app
 description: "RawTorrent — Apple Music-inspired native Flutter + Rust downloader"
 publish_to: 'none'
-version: 0.2.0+2
+version: 0.2.1+3
 
 environment:
   sdk: ^3.14.0
