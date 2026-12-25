@@ -42,7 +42,7 @@ export const PLATFORMS = [
   {
     id: 'windows',
     name: 'Windows',
-    tag: 'x64 MSVC',
+    tag: 'Windows x64',
     arch: 'x86_64',
     size: '~25 MB exe',
     os: 'Windows 10 / 11 (64-bit)',
@@ -148,6 +148,10 @@ export const FAQ_ITEMS = [
   {
     q: 'How does UI Off Mode save battery and RAM?',
     a: 'On desktop it replaces the dashboard with a bare #000000 progress list at 1 Hz polling. On Android it leaves the native Rust foreground service downloading while flushing the Flutter UI when active downloads are running.',
+  },
+  {
+    q: 'How does RawTorrent stay up to date?',
+    a: 'All platforms check GitHub Releases on startup and verify every update with SHA-256 checksums before applying it directly inside the app — zero browser redirects, with automatic backup rollback on desktop.',
   },
   {
     q: 'Is RawTorrent really free with zero ads?',

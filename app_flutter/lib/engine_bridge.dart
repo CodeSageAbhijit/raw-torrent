@@ -431,6 +431,24 @@ class EngineBridge {
     } catch (_) {}
   }
 
+  /// Downloads, verifies SHA-256 + ZIP magic bytes, and launches the native
+  /// Android Package Installer directly via FileProvider (zero browser redirect).
+  static Future<(bool ok, String message)> downloadAndInstallUpdate(String apkUrl, String shaUrl) async {
+    try {
+      final res = await _ch.invokeMethod<Map<dynamic, dynamic>>(
+        'downloadAndInstallUpdate',
+        {'apkUrl': apkUrl, 'shaUrl': shaUrl},
+      );
+      final ok = (res?['ok'] as bool?) ?? false;
+      final msg = ok
+          ? ((res?['message'] as String?) ?? 'Update ready.')
+          : ((res?['error'] as String?) ?? 'Update failed safely.');
+      return (ok, msg);
+    } catch (e) {
+      return (false, 'Update failed safely: $e');
+    }
+  }
+
   /// Destroys the Flutter Activity / Dart VM / GPU surface completely while
   /// `TorrentForegroundService` keeps `librawtorrent_core.so` running at max speed.
   static Future<void> enterUiOffMode() async {

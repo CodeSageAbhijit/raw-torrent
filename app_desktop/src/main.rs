@@ -128,6 +128,8 @@ struct DesktopApp {
     files_loaded_for: Option<usize>,
     available_update: Arc<Mutex<Option<updater::UpdateInfo>>>,
     update_downloading: bool,
+    update_error: Option<String>,
+    update_result: Arc<Mutex<Option<Result<String, String>>>>,
 }
 
 impl DesktopApp {
@@ -290,6 +292,8 @@ impl DesktopApp {
             files_loaded_for: None,
             available_update,
             update_downloading: false,
+            update_error: None,
+            update_result: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -842,6 +846,22 @@ impl DesktopApp {
                     sounds::play(SoundKind::Error, self.sound_enabled);
                 } else {
                     sounds::play(SoundKind::Add, self.sound_enabled);
+                }
+            }
+        }
+        if let Ok(mut g) = self.update_result.lock() {
+            if let Some(res) = g.take() {
+                self.update_downloading = false;
+                match res {
+                    Ok(msg) => {
+                        self.update_error = None;
+                        self.toast = Some((msg, false, Instant::now()));
+                    }
+                    Err(err) => {
+                        self.update_error = Some(err.clone());
+                        self.toast = Some((err, true, Instant::now()));
+                        sounds::play(SoundKind::Error, self.sound_enabled);
+                    }
                 }
             }
         }
@@ -4049,6 +4069,14 @@ impl Render for DesktopApp {
                                 |d, upd| {
                                     let upd_ver = upd.version.clone();
                                     let upd_busy = self.update_downloading;
+                                    let upd_err = self.update_error.clone();
+                                    let btn_label = if upd_busy {
+                                        "Verifying & Installing…"
+                                    } else if upd_err.is_some() {
+                                        "Retry Update"
+                                    } else {
+                                        "Update Now"
+                                    };
                                     d.child(
                                         div()
                                             .w_full()
@@ -4065,10 +4093,26 @@ impl Render for DesktopApp {
                                             .gap_3()
                                             .child(
                                                 div()
-                                                    .text_xs()
-                                                    .font_weight(gpui::FontWeight::BOLD)
-                                                    .text_color(p.text)
-                                                    .child(format!("Update {upd_ver} is available")),
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(gpui::FontWeight::BOLD)
+                                                            .text_color(p.text)
+                                                            .child(format!(
+                                                                "Update {upd_ver} is available · SHA-256 verified in-app"
+                                                            )),
+                                                    )
+                                                    .when_some(upd_err, |c, err| {
+                                                        c.child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(p.accent)
+                                                                .child(err),
+                                                        )
+                                                    }),
                                             )
                                             .child(
                                                 div()
@@ -4086,20 +4130,29 @@ impl Render for DesktopApp {
                                                             return;
                                                         }
                                                         this.update_downloading = true;
-                                                        let toast_slot = this.discover_pending_toast.clone();
+                                                        this.update_error = None;
+                                                        let res_slot = this.update_result.clone();
                                                         let info = upd.clone();
                                                         this.rt.spawn(async move {
-                                                            let msg = match updater::download_and_install(info).await {
-                                                                Ok(m) => (m, false),
-                                                                Err(e) => (e, true),
-                                                            };
-                                                            if let Ok(mut t) = toast_slot.lock() {
-                                                                *t = Some(msg);
+                                                            match updater::download_and_install(info).await {
+                                                                Ok(updater::UpdateResult::HandingOff(m))
+                                                                | Ok(updater::UpdateResult::Restarting(m)) => {
+                                                                    if let Ok(mut t) = res_slot.lock() {
+                                                                        *t = Some(Ok(m));
+                                                                    }
+                                                                    tokio::time::sleep(Duration::from_millis(500)).await;
+                                                                    std::process::exit(0);
+                                                                }
+                                                                Err(e) => {
+                                                                    if let Ok(mut t) = res_slot.lock() {
+                                                                        *t = Some(Err(e));
+                                                                    }
+                                                                }
                                                             }
                                                         });
                                                         cx.notify();
                                                     }))
-                                                    .child(if upd_busy { "Downloading…" } else { "Update Now" }),
+                                                    .child(btn_label),
                                             ),
                                     )
                                 },
@@ -4470,6 +4523,7 @@ fn main() {
 
     let (download_dir, data_dir, log_path) = app_dirs();
     let logs = init_logging(log_path, "GPUI");
+    updater::cleanup_stale_update_files();
 
     application().run(move |cx: &mut App| {
         load_embedded_fonts(cx);

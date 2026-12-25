@@ -1,0 +1,35 @@
+name: Feature Request
+description: Suggest an improvement or new capability for RawTorrent
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Target Platform(s)
+      multiple: true
+      options:
+        - Android
+        - macOS
+        - Windows
+        - All Platforms
+        - Website
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Feature Summary
+      description: Describe the feature you would like to see and how it helps you.
+      placeholder: What should RawTorrent do?
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Additional Context (optional)
+      description: Add mockups, examples, or references if relevant.
+    validations:
+      required: false

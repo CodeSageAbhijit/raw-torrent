@@ -437,6 +437,7 @@ class _ProtocolMovieSheetState extends State<ProtocolMovieSheet> {
                   ),
                   const SizedBox(width: 8),
                   Expanded(
+                    flex: 12,
                     child: AppleButton(
                       label: 'Replay',
                       color: const Color(0x22FFFFFF),

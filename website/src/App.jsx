@@ -14,6 +14,7 @@ import SwarmRaceCard from './components/SwarmRaceCard';
 import DownloadsHub from './components/DownloadsHub';
 import ComparisonTable from './components/ComparisonTable';
 import FaqSection from './components/FaqSection';
+import SupportSection from './components/SupportSection';
 import SpotlightCard from './components/SpotlightCard';
 import ScrollProgressBar from './components/ScrollProgressBar';
 import AnimatedCounter from './components/AnimatedCounter';
@@ -89,6 +90,7 @@ export default function App() {
             <a href="#how" className="nav-link hover:text-ink transition">Quick Start</a>
             <a href="#compare" className="nav-link hover:text-ink transition">Compare</a>
             <a href="#faq" className="nav-link hover:text-ink transition">FAQ</a>
+            <a href="#support" className="nav-link hover:text-ink transition">Support</a>
           </nav>
 
           <div className="flex items-center gap-2.5">
@@ -334,6 +336,23 @@ export default function App() {
           <FaqSection />
         </motion.section>
 
+        {/* SUPPORT, BUG REPORTS & CONTACT */}
+        <motion.section {...reveal} id="support" className="py-14 sm:py-16 border-t border-white/[0.07]">
+          <div className="max-w-2xl mb-8">
+            <div className="inline-flex items-center gap-2 text-[11px] font-mono uppercase tracking-[0.16em] text-[#FF6B4A] mb-2.5">
+              <span className="w-1.5 h-1.5 rounded-full bg-[#FF6B4A]" />
+              Support & Contact
+            </div>
+            <h2 className="text-3xl sm:text-4xl font-extrabold tracking-[-0.025em] leading-[1.12]">
+              Report a bug, pitch an idea, or say hi.
+            </h2>
+            <p className="text-muted mt-2.5 text-sm sm:text-base leading-relaxed">
+              Use structured GitHub templates for issues and feature requests, or send a direct message below.
+            </p>
+          </div>
+          <SupportSection />
+        </motion.section>
+
         {/* WATERMARK CLOSER CTA */}
         <motion.section {...reveal} className="py-14">
           <div className="tr-card rounded-[26px] px-6 py-20 text-center relative overflow-hidden">
@@ -403,6 +422,9 @@ export default function App() {
               <div className="text-[11px] font-mono uppercase tracking-wider text-faint mb-3">Open Source</div>
               <ul className="space-y-2 text-sm text-muted">
                 <li><a href={REPO_URL} target="_blank" rel="noreferrer" className="hover:text-ink transition">GitHub</a></li>
+                <li><a href={`${REPO_URL}/issues/new?template=bug_report.yml`} target="_blank" rel="noreferrer" className="hover:text-ink transition">Report a Bug</a></li>
+                <li><a href={`${REPO_URL}/issues/new?template=feature_request.yml`} target="_blank" rel="noreferrer" className="hover:text-ink transition">Request Feature</a></li>
+                <li><a href="#support" className="hover:text-ink transition">Contact</a></li>
                 <li><a href={PORTFOLIO_URL} target="_blank" rel="noreferrer" className="hover:text-ink transition">Portfolio</a></li>
               </ul>
             </div>

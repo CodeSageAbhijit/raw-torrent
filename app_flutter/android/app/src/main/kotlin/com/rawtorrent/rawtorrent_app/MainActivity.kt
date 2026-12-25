@@ -8,6 +8,8 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
+import androidx.core.content.FileProvider
 import com.rawtorrent.app.AppPrefs
 import com.rawtorrent.app.MediaStoreExporter
 import com.rawtorrent.app.NativeEngine
@@ -27,6 +29,11 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
 
 /**
  * Thin Flutter host bridging `com.rawtorrent.app/engine` to our singleton
@@ -46,6 +53,7 @@ class MainActivity : FlutterActivity() {
         }
         TorrentForegroundService.uiAlive = true
         TorrentForegroundService.syncState(this)
+        cleanupStaleUpdates()
         handleIntent(intent)
     }
 
@@ -78,7 +86,7 @@ class MainActivity : FlutterActivity() {
                 val ok = NativeEngine.ensureInitialized(applicationContext, turboMode = AppPrefs.load(applicationContext).profile == 3)
                 val info = mapOf(
                     "ok" to ok,
-                    "version" to (if (ok) runCatching { NativeEngine.nativeVersion() }.getOrDefault("0.1.0") else "0.1.0"),
+                    "version" to (if (ok) runCatching { NativeEngine.nativeVersion() }.getOrDefault("0.2.0") else "0.2.0"),
                     "error" to (if (ok) "" else runCatching { NativeEngine.nativeLastError() }.getOrDefault("Engine failed to start")),
                     "ramGiB" to NativeEngine.detectedRamGiB(applicationContext),
                     "downloadPath" to NativeEngine.getDownloadPath(applicationContext),
@@ -400,7 +408,182 @@ class MainActivity : FlutterActivity() {
                 result.success(true)
             }
 
+            "downloadAndInstallUpdate" -> {
+                val apkUrl = call.argument<String>("apkUrl") ?: ""
+                val shaUrl = call.argument<String>("shaUrl") ?: ""
+                scope.launch {
+                    val outcome = performInAppApkUpdate(apkUrl, shaUrl)
+                    withContext(Dispatchers.Main) { result.success(outcome) }
+                }
+            }
+
             else -> result.notImplemented()
+        }
+    }
+
+    private fun cleanupStaleUpdates() {
+        runCatching {
+            val dir = File(cacheDir, "updates")
+            if (dir.exists()) {
+                dir.listFiles()?.forEach { f ->
+                    if (f.name.endsWith(".part") || (System.currentTimeMillis() - f.lastModified() > 24L * 3600L * 1000L)) {
+                        f.delete()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun isAllowedUpdateUrl(raw: String): Boolean {
+        return runCatching {
+            val u = URL(raw.trim())
+            u.protocol.equals("https", ignoreCase = true) &&
+                u.host.lowercase() in ALLOWED_UPDATE_HOSTS
+        }.getOrDefault(false)
+    }
+
+    private fun openValidatedConnection(rawUrl: String): HttpURLConnection {
+        var current = rawUrl.trim()
+        repeat(6) {
+            if (!isAllowedUpdateUrl(current)) {
+                error("Refused untrusted update host or non-HTTPS URL.")
+            }
+            val conn = (URL(current).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 15_000
+                readTimeout = 30_000
+                instanceFollowRedirects = false
+                setRequestProperty("User-Agent", "RawTorrent-Updater/0.2")
+            }
+            val code = conn.responseCode
+            if (code in 300..399) {
+                val loc = conn.getHeaderField("Location") ?: error("Redirect missing Location header.")
+                conn.disconnect()
+                current = if (loc.startsWith("http")) loc else URL(URL(current), loc).toString()
+                return@repeat
+            }
+            if (code != HttpURLConnection.HTTP_OK) {
+                conn.disconnect()
+                error("Update server returned HTTP $code.")
+            }
+            return conn
+        }
+        error("Too many redirects while downloading update.")
+    }
+
+    private fun parseSha256Hex(raw: String): String {
+        val token = raw.trim().split(Regex("\\s+")).firstOrNull()?.lowercase() ?: ""
+        if (token.length != 64 || !token.all { it in '0'..'9' || it in 'a'..'f' }) {
+            error("Invalid SHA-256 checksum file format.")
+        }
+        return token
+    }
+
+    private fun performInAppApkUpdate(apkUrl: String, shaUrl: String): Map<String, Any> {
+        val updatesDir = File(cacheDir, "updates").apply { mkdirs() }
+        val partFile = File(updatesDir, "rawtorrent-update.apk.part")
+        val finalFile = File(updatesDir, "rawtorrent-update.apk")
+        return try {
+            if (apkUrl.isBlank() || shaUrl.isBlank()) {
+                return mapOf("ok" to false, "error" to "Release is missing APK or checksum file.")
+            }
+            if (!isAllowedUpdateUrl(apkUrl) || !isAllowedUpdateUrl(shaUrl)) {
+                return mapOf("ok" to false, "error" to "Refused untrusted update URL.")
+            }
+
+            // 1. Fetch & parse authoritative SHA-256 checksum first.
+            val shaConn = openValidatedConnection(shaUrl)
+            val expectedSha = try {
+                shaConn.inputStream.bufferedReader().use { parseSha256Hex(it.readText()) }
+            } finally {
+                shaConn.disconnect()
+            }
+
+            // 2. Stream APK into cacheDir/updates/ with hard size cap & inline SHA-256.
+            partFile.delete()
+            val apkConn = openValidatedConnection(apkUrl)
+            val md = MessageDigest.getInstance("SHA-256")
+            var total = 0L
+            val magic = ByteArray(4)
+            var magicRead = 0
+            try {
+                val cl = apkConn.contentLengthLong
+                if (cl > MAX_UPDATE_BYTES) {
+                    error("APK exceeds safety limit (120 MB).")
+                }
+                apkConn.inputStream.use { input ->
+                    FileOutputStream(partFile).use { output ->
+                        val buf = ByteArray(32 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            if (magicRead < 4) {
+                                val take = minOf(4 - magicRead, n)
+                                System.arraycopy(buf, 0, magic, magicRead, take)
+                                magicRead += take
+                            }
+                            total += n
+                            if (total > MAX_UPDATE_BYTES) {
+                                error("APK exceeded safety limit (120 MB).")
+                            }
+                            md.update(buf, 0, n)
+                            output.write(buf, 0, n)
+                        }
+                    }
+                }
+            } finally {
+                apkConn.disconnect()
+            }
+
+            // 3. Verify size bounds, ZIP/APK magic bytes (PK\x03\x04), and SHA-256 digest.
+            if (total < MIN_UPDATE_BYTES) {
+                partFile.delete()
+                return mapOf("ok" to false, "error" to "Downloaded APK is incomplete (${total / 1024} KB).")
+            }
+            val isZip = magicRead == 4 &&
+                magic[0] == 0x50.toByte() && magic[1] == 0x4B.toByte() &&
+                magic[2] == 0x03.toByte() && magic[3] == 0x04.toByte()
+            if (!isZip) {
+                partFile.delete()
+                return mapOf("ok" to false, "error" to "Downloaded file is not a valid APK package.")
+            }
+            val actualSha = md.digest().joinToString("") { "%02x".format(it) }
+            if (actualSha != expectedSha) {
+                partFile.delete()
+                return mapOf("ok" to false, "error" to "Integrity check failed (SHA-256 mismatch). Update discarded.")
+            }
+
+            // 4. Atomically move verified APK into place.
+            finalFile.delete()
+            if (!partFile.renameTo(finalFile)) {
+                partFile.copyTo(finalFile, overwrite = true)
+                partFile.delete()
+            }
+
+            // 5. Handle Android 8+ "Install unknown apps" permission cleanly.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+                val permIntent = Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:$packageName"),
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                runOnUiThread { runCatching { startActivity(permIntent) } }
+                return mapOf(
+                    "ok" to false,
+                    "needsPermission" to true,
+                    "error" to "Allow 'Install unknown apps' for RawTorrent, then tap Retry.",
+                )
+            }
+
+            // 6. Launch native Android Package Installer directly via FileProvider (zero browser redirect!).
+            val apkUri = FileProvider.getUriForFile(this, "$packageName.fileprovider", finalFile)
+            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(apkUri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            runOnUiThread { runCatching { startActivity(installIntent) } }
+            mapOf("ok" to true, "message" to "Verified APK ready — opening Android installer…")
+        } catch (t: Throwable) {
+            runCatching { partFile.delete() }
+            mapOf("ok" to false, "error" to (t.message ?: "Update failed safely."))
         }
     }
 
@@ -483,5 +666,12 @@ class MainActivity : FlutterActivity() {
 
     companion object {
         private const val REQ_PICK_TORRENT = 2001
+        private const val MIN_UPDATE_BYTES = 1024L * 1024L // 1 MiB
+        private const val MAX_UPDATE_BYTES = 120L * 1024L * 1024L // 120 MiB
+        private val ALLOWED_UPDATE_HOSTS = setOf(
+            "github.com",
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com",
+        )
     }
 }

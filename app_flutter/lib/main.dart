@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'engine_bridge.dart';
+import 'updater.dart';
 import 'music/apple_components.dart';
 import 'music/apple_theme.dart';
 import 'music/discover_page.dart';
@@ -48,9 +49,12 @@ class _RawTorrentMusicAppState extends State<RawTorrentMusicApp> {
   SessionModel? _moreTarget;
   SessionModel? _deleteTarget;
 
-  String _version = '0.1.0';
+  String _version = '0.2.0';
   String _downloadPath = '';
   double _ramGiB = 6.0;
+  UpdateInfo? _availableUpdate;
+  bool _updateBusy = false;
+  String? _updateError;
 
   @override
   void initState() {
@@ -78,7 +82,7 @@ class _RawTorrentMusicAppState extends State<RawTorrentMusicApp> {
       if (mounted) {
         setState(() {
           _engineReady = ok;
-          _version = (info['version'] as String?) ?? '0.1.0';
+          _version = (info['version'] as String?) ?? '0.2.0';
           _downloadPath = (info['downloadPath'] as String?) ?? '';
           _ramGiB = (info['ramGiB'] as num?)?.toDouble() ?? 6.0;
           final err = (info['error'] as String?) ?? '';
@@ -89,6 +93,7 @@ class _RawTorrentMusicAppState extends State<RawTorrentMusicApp> {
       final m = (info['initialMagnet'] as String?) ?? '';
       if (ok && m.isNotEmpty) await _addMagnet(m);
       _startPolling();
+      unawaited(_checkForUpdate());
     } catch (e) {
       if (mounted) {
         setState(() {
@@ -102,6 +107,32 @@ class _RawTorrentMusicAppState extends State<RawTorrentMusicApp> {
   void _startPolling() {
     _pollTimer?.cancel();
     _pollTimer = Timer.periodic(Duration(milliseconds: _uiOff ? 1000 : 520), (_) => _poll());
+  }
+
+  Future<void> _checkForUpdate() async {
+    try {
+      final info = await AppUpdater.checkForUpdate();
+      if (mounted && info != null) {
+        setState(() => _availableUpdate = info);
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _installUpdate() async {
+    final upd = _availableUpdate;
+    if (upd == null || _updateBusy) return;
+    _sfx('click');
+    setState(() {
+      _updateBusy = true;
+      _updateError = null;
+    });
+    final (ok, msg) = await EngineBridge.downloadAndInstallUpdate(upd.apkUrl, upd.sha256Url);
+    if (!mounted) return;
+    setState(() {
+      _updateBusy = false;
+      _updateError = ok ? null : msg;
+    });
+    _toast(msg, error: !ok);
   }
 
   Future<void> _poll() async {
@@ -417,6 +448,65 @@ class _RawTorrentMusicAppState extends State<RawTorrentMusicApp> {
                   _toast(msg, error: !ok);
                 },
                 onAskRemove: () => setState(() => _deleteTarget = expanded),
+              ),
+            ),
+
+          if (_availableUpdate != null && expanded == null)
+            SafeArea(
+              child: Align(
+                alignment: Alignment.topCenter,
+                child: Container(
+                  margin: EdgeInsets.fromLTRB(16, _toastMsg != null ? 58 : 8, 16, 0),
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                  decoration: BoxDecoration(
+                    color: p.isDark ? p.cardElevated : const Color(0xFFFFFFFF),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: p.accent.withValues(alpha: 0.45)),
+                    boxShadow: [BoxShadow(color: p.shadow, blurRadius: 16, offset: const Offset(0, 6))],
+                  ),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'Update ${_availableUpdate!.version} available · SHA-256 verified',
+                              style: musicStyle(color: p.text, size: 12.5, weight: FontWeight.w700),
+                            ),
+                            if (_updateError != null)
+                              Padding(
+                                padding: const EdgeInsets.only(top: 2),
+                                child: Text(
+                                  _updateError!,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: musicStyle(color: p.accent, size: 11.5),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      AppleButton(
+                        label: _updateBusy
+                            ? 'Verifying…'
+                            : (_updateError != null ? 'Retry' : 'Update'),
+                        color: p.accent,
+                        onTap: _installUpdate,
+                      ),
+                      const SizedBox(width: 4),
+                      GestureDetector(
+                        onTap: () => setState(() => _availableUpdate = null),
+                        child: Padding(
+                          padding: const EdgeInsets.all(4),
+                          child: AMGlyph(AMIcon.close, size: 14, color: p.textSecondary),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               ),
             ),
 
