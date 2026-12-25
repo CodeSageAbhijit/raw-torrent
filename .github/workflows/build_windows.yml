@@ -1,5 +1,8 @@
 name: Build Desktop (Windows & macOS)
 
+permissions:
+  contents: write
+
 on:
   workflow_dispatch:
   push:
@@ -29,12 +32,29 @@ jobs:
         working-directory: app_desktop
         run: cargo build --release --target x86_64-pc-windows-msvc
 
-      - name: Upload Windows executable
+      - name: Package Windows executable
+        shell: pwsh
+        run: |
+          Copy-Item app_desktop/target/x86_64-pc-windows-msvc/release/rawtorrent-desktop.exe rawtorrent-desktop-windows-x64.exe
+          Compress-Archive -Path rawtorrent-desktop-windows-x64.exe -DestinationPath rawtorrent-desktop-windows-x64.zip -Force
+
+      - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
           name: rawtorrent-desktop-windows-x64
-          path: app_desktop/target/x86_64-pc-windows-msvc/release/rawtorrent-desktop.exe
+          path: rawtorrent-desktop-windows-x64.zip
           if-no-files-found: error
+
+      - name: Publish Windows build to public GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.1.0
+          name: RawTorrent v0.1.0
+          body: Public native Rust builds for Windows (x64) and macOS (Apple Silicon). Zero sign-in required.
+          make_latest: true
+          files: |
+            rawtorrent-desktop-windows-x64.exe
+            rawtorrent-desktop-windows-x64.zip
 
   build-macos:
     runs-on: macos-15
@@ -54,11 +74,22 @@ jobs:
         run: cargo build --release
 
       - name: Package RawTorrent.app bundle with icon
-        run: bash scripts/package_macos_app.sh
+        run: |
+          bash scripts/package_macos_app.sh
+          cd dist/macos && zip -r ../../RawTorrent-macOS-arm64.app.zip RawTorrent.app
 
-      - name: Upload macOS app bundle
+      - name: Upload macOS artifact
         uses: actions/upload-artifact@v4
         with:
           name: rawtorrent-desktop-macos-arm64
-          path: dist/macos/RawTorrent.app
+          path: RawTorrent-macOS-arm64.app.zip
           if-no-files-found: error
+
+      - name: Publish macOS build to public GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.1.0
+          name: RawTorrent v0.1.0
+          body: Public native Rust builds for Windows (x64) and macOS (Apple Silicon). Zero sign-in required.
+          make_latest: true
+          files: RawTorrent-macOS-arm64.app.zip
