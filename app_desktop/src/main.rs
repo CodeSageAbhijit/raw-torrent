@@ -20,10 +20,12 @@ mod updater;
 
 use gpui::{
     Animation, AnimationExt as _, App, Bounds, Context, ElementId, FocusHandle, Image, ImageFormat,
-    KeyDownEvent, SharedString, TitlebarOptions, Window, WindowAppearance, WindowBounds,
-    WindowOptions, canvas, div, ease_out_quint, fill, img, linear_color_stop, linear_gradient,
-    point, prelude::*, px, rgb, rgba, size,
+    KeyBinding, KeyDownEvent, Menu, MenuItem, SharedString, TitlebarOptions, Window,
+    WindowAppearance, WindowBounds, WindowOptions, actions, canvas, div, ease_out_quint, fill,
+    img, linear_color_stop, linear_gradient, point, prelude::*, px, rgb, rgba, size,
 };
+
+actions!(rawtorrent, [Quit]);
 use gpui_platform::application;
 use logging::{SharedLogBuffer, app_dirs, init_logging};
 use rawtorrent_core::{
@@ -6278,6 +6280,23 @@ fn main() {
 
     application().run(move |cx: &mut App| {
         load_embedded_fonts(cx);
+        cx.on_action(|_: &Quit, cx| {
+            sounds::stop_narration();
+            tracing::info!("Quit action (Cmd+Q / Menu) — terminating process cleanly");
+            cx.quit();
+            std::process::exit(0);
+        });
+        cx.bind_keys([
+            #[cfg(target_os = "macos")]
+            KeyBinding::new("cmd-q", Quit, None),
+            #[cfg(not(target_os = "macos"))]
+            KeyBinding::new("ctrl-q", Quit, None),
+        ]);
+        cx.set_menus(vec![Menu {
+            name: "RawTorrent".into(),
+            items: vec![MenuItem::action("Quit RawTorrent", Quit)],
+            disabled: false,
+        }]);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 sounds::stop_narration();

@@ -12,6 +12,7 @@ import P2pDiagram from './components/P2pDiagram';
 import InstallStepVisuals from './components/InstallStepVisuals';
 import SwarmRaceCard from './components/SwarmRaceCard';
 import DownloadsHub from './components/DownloadsHub';
+import DragToInstall from './components/DragToInstall';
 import ComparisonTable from './components/ComparisonTable';
 import FaqSection from './components/FaqSection';
 import SupportSection from './components/SupportSection';
@@ -315,6 +316,12 @@ export default function App() {
               Download for every device.
             </h2>
           </div>
+          <DragToInstall
+            activePlatform={activePlatform}
+            onSelect={setActivePlatform}
+            platforms={latestRelease.platforms}
+            version={latestRelease.version}
+          />
           <DownloadsHub
             activePlatform={activePlatform}
             onSelect={setActivePlatform}
