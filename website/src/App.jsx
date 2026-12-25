@@ -96,8 +96,6 @@ export default function App() {
           <div className="flex items-center gap-2.5">
             <a
               href={REPO_URL}
-              target="_blank"
-              rel="noreferrer"
               className="btn-sheen inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-[10px] border border-white/12 bg-surface hover:border-crimson/40 text-xs font-semibold text-ink"
             >
               <Github className="w-3.5 h-3.5" />
@@ -378,8 +376,6 @@ export default function App() {
               </a>
               <a
                 href={REPO_URL}
-                target="_blank"
-                rel="noreferrer"
                 className="btn-sheen inline-flex items-center gap-2 px-6 py-3 rounded-[12px] bg-surface2 border border-white/12 hover:border-crimson/40 font-semibold text-sm"
               >
                 View Source Code
@@ -421,11 +417,11 @@ export default function App() {
             <div>
               <div className="text-[11px] font-mono uppercase tracking-wider text-faint mb-3">Open Source</div>
               <ul className="space-y-2 text-sm text-muted">
-                <li><a href={REPO_URL} target="_blank" rel="noreferrer" className="hover:text-ink transition">GitHub</a></li>
-                <li><a href={`${REPO_URL}/issues/new?template=bug_report.yml`} target="_blank" rel="noreferrer" className="hover:text-ink transition">Report a Bug</a></li>
-                <li><a href={`${REPO_URL}/issues/new?template=feature_request.yml`} target="_blank" rel="noreferrer" className="hover:text-ink transition">Request Feature</a></li>
+                <li><a href={REPO_URL} className="hover:text-ink transition">GitHub</a></li>
+                <li><a href={`${REPO_URL}/issues/new?template=bug_report.yml`} className="hover:text-ink transition">Report a Bug</a></li>
+                <li><a href={`${REPO_URL}/issues/new?template=feature_request.yml`} className="hover:text-ink transition">Request Feature</a></li>
                 <li><a href="#support" className="hover:text-ink transition">Contact</a></li>
-                <li><a href={PORTFOLIO_URL} target="_blank" rel="noreferrer" className="hover:text-ink transition">Portfolio</a></li>
+                <li><a href={PORTFOLIO_URL} className="hover:text-ink transition">Portfolio</a></li>
               </ul>
             </div>
           </div>
@@ -436,8 +432,6 @@ export default function App() {
               Built by{' '}
               <a
                 href={PORTFOLIO_URL}
-                target="_blank"
-                rel="noreferrer"
                 className="text-ink font-semibold hover:text-[#FF6B4A] transition"
               >
                 Abhijeet Kad

@@ -83,10 +83,28 @@ export const PLATFORMS = [
 
 export const COMPARISON_ROWS = [
   {
-    feature: 'Download Engine',
-    raw: 'Pure Rust (librqbit + Tokio)',
-    utorrent: 'Proprietary C++ + ad layers',
-    libre: 'jlibtorrent (C++ / JNI)',
+    feature: 'Idle RAM (Android PSS)*',
+    raw: '38.4 MB (6.4× lighter)',
+    utorrent: '245.0 MB (ad SDKs)',
+    libre: '~80–120 MB (ref.)',
+  },
+  {
+    feature: 'Active RAM (Android PSS)*',
+    raw: '99.9 MB (2.7× lighter)',
+    utorrent: '268.4 MB',
+    libre: '~140–220 MB (ref.)',
+  },
+  {
+    feature: 'Peak Download Speed*',
+    raw: '35.27 MB/s mobile · 42.40 MB/s Mac',
+    utorrent: '24.03 MB/s RX (20.6 MB/s UI)',
+    libre: '~18–26 MB/s (SAF/FUSE var.)',
+  },
+  {
+    feature: 'Sustained Avg RX (5G)*',
+    raw: '23.18 MB/s (steady)',
+    utorrent: '22.39 MB/s (dips to 7.6)',
+    libre: '~16–22 MB/s (ref.)',
   },
   {
     feature: 'Desktop Size (zipped)',
@@ -99,6 +117,12 @@ export const COMPARISON_ROWS = [
     raw: '~79 MB (GPUI + Metal)',
     utorrent: 'High (embedded ad WebViews)',
     libre: 'Android only',
+  },
+  {
+    feature: 'Download Engine',
+    raw: 'Pure Rust (librqbit + Tokio)',
+    utorrent: 'Proprietary C++ + ad layers',
+    libre: 'jlibtorrent (C++ / JNI)',
   },
   {
     feature: 'Ads, Tracking & Upsells',
@@ -119,18 +143,21 @@ export const COMPARISON_ROWS = [
     libre: 'Persistent service',
   },
   {
+    feature: 'In-App Auto-Updater',
+    raw: 'SHA-256 verified + rollback',
+    utorrent: 'Store / external installer',
+    libre: 'F-Droid / Play Store',
+  },
+  {
     feature: 'UI Off Mode',
     raw: 'Yes (minimal #000000 mode)',
     utorrent: 'No',
     libre: 'No',
   },
-  {
-    feature: 'Selective Sub-Files',
-    raw: 'Yes (live toggle + Apply)',
-    utorrent: 'Yes',
-    libre: 'Yes',
-  },
 ];
+
+export const COMPARISON_NOTE =
+  '* RawTorrent and µTorrent Mobile figures were measured head-to-head on Galaxy SM_E156B (Android 16, 5G) on the same 758 MB swarm; Mac peak (42.40 MB/s) measured locally with rust_core. LibreTorrent figures are representative jlibtorrent/Android reference ranges (not yet run side-by-side on the same device).';
 
 export const FAQ_ITEMS = [
   {

@@ -3,6 +3,23 @@ description: Suggest an improvement or new capability for RawTorrent
 title: "[Feature]: "
 labels: ["enhancement"]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        ### How to write a great feature request
+        1. **One idea per issue** makes it easier to discuss, prioritize, and ship.
+        2. **Use a clear title**, e.g. `[Feature]: Show per-file SHA-256 checksum after export`.
+        3. **Explain the problem first**, then your proposed solution.
+
+        <details>
+        <summary><strong>Click to view a good example feature request</strong></summary>
+
+        - **Target Platform(s):** Android, macOS, Windows
+        - **Problem it solves:** When downloading multi-GB Linux ISO folders, I want to verify the file checksum without switching to Terminal.
+        - **Proposed solution:** Add a "Copy SHA-256" action inside the torrent's Files tab once download reaches 100%.
+        - **Why it fits RawTorrent:** Zero extra RAM when idle and keeps users inside the app with zero redirects.
+        </details>
+
   - type: dropdown
     id: platform
     attributes:
@@ -18,18 +35,27 @@ body:
       required: true
 
   - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Motivation
+      description: What limitation or friction are you running into today?
+      placeholder: "Right now, when I try to..."
+    validations:
+      required: true
+
+  - type: textarea
     id: summary
     attributes:
-      label: Feature Summary
-      description: Describe the feature you would like to see and how it helps you.
-      placeholder: What should RawTorrent do?
+      label: Proposed Solution
+      description: Describe how you'd like the feature to behave.
+      placeholder: "It would be helpful if RawTorrent..."
     validations:
       required: true
 
   - type: textarea
     id: details
     attributes:
-      label: Additional Context (optional)
+      label: Alternatives or Extra Context (optional)
       description: Add mockups, examples, or references if relevant.
     validations:
       required: false

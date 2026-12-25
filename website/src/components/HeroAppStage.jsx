@@ -346,8 +346,6 @@ export default function HeroAppStage({ activePlatform, onSelect }) {
                       </div>
                       <a
                         href={REPO_URL}
-                        target="_blank"
-                        rel="noreferrer"
                         className="btn-sheen inline-flex items-center gap-1.5 px-3 py-1 rounded-lg border border-black/15 text-xs font-bold hover:bg-black/[0.04]"
                       >
                         <Star className="w-3.5 h-3.5" />
@@ -388,8 +386,6 @@ export default function HeroAppStage({ activePlatform, onSelect }) {
                         <div className="flex flex-wrap gap-2.5 mt-4">
                           <a
                             href={REPO_URL}
-                            target="_blank"
-                            rel="noreferrer"
                             className="btn-sheen inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0f172a] text-white text-xs font-bold hover:bg-black"
                           >
                             <Star className="w-3.5 h-3.5" />
