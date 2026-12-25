@@ -3,6 +3,10 @@ name: Build Desktop (Windows & macOS)
 permissions:
   contents: write
 
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   workflow_dispatch:
   push:
