@@ -48,8 +48,8 @@ jobs:
       - name: Publish Windows build to public GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.1.0
-          name: RawTorrent v0.1.0
+          tag_name: v0.2.0
+          name: RawTorrent v0.2.0
           body: Public native Rust builds for Windows (x64) and macOS (Apple Silicon). Zero sign-in required.
           make_latest: true
           files: |
@@ -88,8 +88,8 @@ jobs:
       - name: Publish macOS build to public GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.1.0
-          name: RawTorrent v0.1.0
+          tag_name: v0.2.0
+          name: RawTorrent v0.2.0
           body: Public native Rust builds for Windows (x64) and macOS (Apple Silicon). Zero sign-in required.
           make_latest: true
           files: RawTorrent-macOS-arm64.app.zip
