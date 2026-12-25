@@ -36,29 +36,23 @@ jobs:
         working-directory: app_desktop
         run: cargo build --release --target x86_64-pc-windows-msvc
 
-      - name: Package Windows executable
+      - name: Package Windows executable + SHA256
         shell: pwsh
         run: |
           Copy-Item app_desktop/target/x86_64-pc-windows-msvc/release/rawtorrent-desktop.exe rawtorrent-desktop-windows-x64.exe
-          Compress-Archive -Path rawtorrent-desktop-windows-x64.exe -DestinationPath rawtorrent-desktop-windows-x64.zip -Force
-
-      - name: Upload Windows artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: rawtorrent-desktop-windows-x64
-          path: rawtorrent-desktop-windows-x64.zip
-          if-no-files-found: error
+          $hash = (Get-FileHash -Algorithm SHA256 rawtorrent-desktop-windows-x64.exe).Hash.ToLower()
+          "$hash  rawtorrent-desktop-windows-x64.exe" | Out-File -Encoding ascii windows-sha256.txt
 
       - name: Publish Windows build to public GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v0.2.0
           name: RawTorrent v0.2.0
-          body: Public native Rust builds for Windows (x64) and macOS (Apple Silicon). Zero sign-in required.
+          body: Public native Rust builds for Windows (x64 .exe), macOS (Apple Silicon .dmg), and Android (ARM64 .apk). Zero sign-in required.
           make_latest: true
           files: |
             rawtorrent-desktop-windows-x64.exe
-            rawtorrent-desktop-windows-x64.zip
+            windows-sha256.txt
 
   build-macos:
     runs-on: macos-15
@@ -77,23 +71,22 @@ jobs:
         working-directory: app_desktop
         run: cargo build --release
 
-      - name: Package RawTorrent.app bundle with icon
+      - name: Package RawTorrent.app + DMG + SHA256
         run: |
           bash scripts/package_macos_app.sh
-          cd dist/macos && zip -r ../../RawTorrent-macOS-arm64.app.zip RawTorrent.app
+          rm -rf dmg_stage && mkdir -p dmg_stage
+          cp -R dist/macos/RawTorrent.app dmg_stage/
+          ln -s /Applications dmg_stage/Applications
+          hdiutil create -volname "RawTorrent" -srcfolder dmg_stage -ov -format UDZO RawTorrent-macOS-arm64.dmg
+          shasum -a 256 RawTorrent-macOS-arm64.dmg > macos-sha256.txt
 
-      - name: Upload macOS artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: rawtorrent-desktop-macos-arm64
-          path: RawTorrent-macOS-arm64.app.zip
-          if-no-files-found: error
-
-      - name: Publish macOS build to public GitHub Release
+      - name: Publish macOS DMG to public GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v0.2.0
           name: RawTorrent v0.2.0
-          body: Public native Rust builds for Windows (x64) and macOS (Apple Silicon). Zero sign-in required.
+          body: Public native Rust builds for Windows (x64 .exe), macOS (Apple Silicon .dmg), and Android (ARM64 .apk). Zero sign-in required.
           make_latest: true
-          files: RawTorrent-macOS-arm64.app.zip
+          files: |
+            RawTorrent-macOS-arm64.dmg
+            macos-sha256.txt

@@ -70,8 +70,7 @@ export default function DownloadsHub({ activePlatform, onSelect }) {
 
             <a
               href={p.downloadUrl}
-              target="_blank"
-              rel="noreferrer"
+              download={p.filename}
               onClick={(e) => e.stopPropagation()}
               className="btn-sheen mt-6 w-full inline-flex items-center justify-center gap-2 px-4 py-3 rounded-[12px] text-sm font-bold"
               style={{

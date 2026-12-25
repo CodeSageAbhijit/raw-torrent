@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! Apple Music–styled multipage GPUI Desktop App (macOS & Windows).
 //! Shares the exact same UI-agnostic `rawtorrent_core` engine as Android Flutter.
 //!
@@ -14,6 +16,7 @@ mod logging;
 mod protocol_movie;
 mod sounds;
 mod theme;
+mod updater;
 
 use gpui::{
     Animation, AnimationExt as _, App, Bounds, Context, ElementId, FocusHandle, Image, ImageFormat,
@@ -123,6 +126,8 @@ struct DesktopApp {
     files_list: Vec<TorrentFileEntry>,
     files_draft: HashSet<usize>,
     files_loaded_for: Option<usize>,
+    available_update: Arc<Mutex<Option<updater::UpdateInfo>>>,
+    update_downloading: bool,
 }
 
 impl DesktopApp {
@@ -167,6 +172,17 @@ impl DesktopApp {
 
         let magnet_focus = cx.focus_handle();
         let discover_focus = cx.focus_handle();
+        let available_update: Arc<Mutex<Option<updater::UpdateInfo>>> = Arc::new(Mutex::new(None));
+        {
+            let slot = available_update.clone();
+            rt.spawn(async move {
+                if let Some(info) = updater::check_for_update().await {
+                    if let Ok(mut g) = slot.lock() {
+                        *g = Some(info);
+                    }
+                }
+            });
+        }
         let _ = window.appearance();
         let logo_image = Arc::new(Image::from_bytes(ImageFormat::Png, LOGO_PNG.to_vec()));
 
@@ -272,6 +288,8 @@ impl DesktopApp {
             files_list: Vec::new(),
             files_draft: HashSet::new(),
             files_loaded_for: None,
+            available_update,
+            update_downloading: false,
         }
     }
 
@@ -4026,6 +4044,66 @@ impl Render for DesktopApp {
                             .id("page-scroll")
                             .overflow_y_scroll()
                             .p_6()
+                            .when_some(
+                                self.available_update.lock().ok().and_then(|g| g.clone()),
+                                |d, upd| {
+                                    let upd_ver = upd.version.clone();
+                                    let upd_busy = self.update_downloading;
+                                    d.child(
+                                        div()
+                                            .w_full()
+                                            .mb_4()
+                                            .px_4()
+                                            .py_2p5()
+                                            .rounded_xl()
+                                            .bg(p.accent_soft)
+                                            .border_1()
+                                            .border_color(gpui::Hsla::from(rgba(0xFA243C55)))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_3()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(p.text)
+                                                    .child(format!("Update {upd_ver} is available")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("update-install-btn")
+                                                    .cursor_pointer()
+                                                    .px_3()
+                                                    .py_1()
+                                                    .rounded_full()
+                                                    .bg(p.accent)
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                                    .text_color(rgb(0xFFFFFF))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if this.update_downloading {
+                                                            return;
+                                                        }
+                                                        this.update_downloading = true;
+                                                        let toast_slot = this.discover_pending_toast.clone();
+                                                        let info = upd.clone();
+                                                        this.rt.spawn(async move {
+                                                            let msg = match updater::download_and_install(info).await {
+                                                                Ok(m) => (m, false),
+                                                                Err(e) => (e, true),
+                                                            };
+                                                            if let Ok(mut t) = toast_slot.lock() {
+                                                                *t = Some(msg);
+                                                            }
+                                                        });
+                                                        cx.notify();
+                                                    }))
+                                                    .child(if upd_busy { "Downloading…" } else { "Update Now" }),
+                                            ),
+                                    )
+                                },
+                            )
                             .child(page_content),
                     )
                     .when_some(mini, |d, s| d.child(self.render_mini_player(&s, p, cx))),
