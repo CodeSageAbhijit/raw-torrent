@@ -1,121 +1,108 @@
-# RawTorrent - Desktop Torrent Application
+# RawTorrent
 
-**RawTorrent** is a high-performance, modern Desktop BitTorrent client built with web technologies but designed to operate seamlessly as a native desktop application. It combines a rich, data-driven visual interface with granular protocol controls to offer a robust and visually stunning peer-to-peer downloading experience.
+A high-speed, UI-agnostic native **Rust** BitTorrent engine powering lightweight, native apps on **Android**, **macOS**, and **Windows** — built for maximum throughput, low RAM usage, and clear protocol visibility.
 
----
+[![Latest Release](https://img.shields.io/github/v/release/CodeSageAbhijit/raw-torrent?style=flat-square&color=e11d48)](https://github.com/CodeSageAbhijit/raw-torrent/releases/latest)
+[![Platform](https://img.shields.io/badge/platforms-Android%20%7C%20macOS%20%7C%20Windows-111827?style=flat-square)](https://apps.abhijit-kad.dev/rawtorrent)
+[![License: MIT](https://img.shields.io/badge/license-MIT-374151?style=flat-square)](LICENSE)
 
-## 🏗️ Architecture Deep Scan
+**Downloads & Release Hub:** https://apps.abhijit-kad.dev/rawtorrent  
+*(Automatically synced to the latest GitHub Release — version badge, exact file sizes, and direct download URLs.)*
 
-RawTorrent implements an isomorphic, multi-process architecture bundled locally by Electron:
+| Platform | Artifact | Direct Download |
+|---|---|---|
+| **Android (ARM64)** | `rawtorrent-android-arm64.apk` | [Download APK](https://github.com/CodeSageAbhijit/raw-torrent/releases/latest/download/rawtorrent-android-arm64.apk) |
+| **macOS (Apple Silicon)** | `RawTorrent-macOS-arm64.dmg` | [Download DMG](https://github.com/CodeSageAbhijit/raw-torrent/releases/latest/download/RawTorrent-macOS-arm64.dmg) |
+| **Windows (x64)** | `rawtorrent-desktop-windows-x64.exe` | [Download EXE](https://github.com/CodeSageAbhijit/raw-torrent/releases/latest/download/rawtorrent-desktop-windows-x64.exe) |
 
-1. **The Desktop Shell (Electron)**  
-   Packages the application into an executable. It internally spins up an Express daemon to handle the backend jobs and routes the Next.js static renderer safely into the local WebView.
-   
-2. **The Frontend Layer (Next.js + React 19 + TailwindCSS v4)**  
-   Provides a highly reactive user interface.
-   - **Visual Analytics**: Interactive map projections mapping global peer IPs directly onto standard DHT logic using `d3-geo`, `react-simple-maps`, and `topojson-client`.
-   - **Progress Engine**: A specialized React tree processes WebSockets frames continuously to render block grids without layout-thrashing the DOM.
-
-3. **The Backend Layer (Node.js + Express + WebTorrent)**  
-   A dedicated daemon operating outside the UI thread, bypassing Electron WebView memory constraints.
-   - **WebTorrent Core**: `webtorrent` module augmented by `bittorrent-dht` and `bittorrent-tracker` for maximal swarm acquisition.
-   - **Real-time Pipeline**: Express REST APIs for complex mutations (Pause/Resume/Delete) and an integrated WebSocket server (`ws`) pushing high-frequency piece block data directly to the frontend.
-   - **Safe Storage**: Uses an intelligent sequential writing pipeline, minimizing SSD degradation by tracking pieces asynchronously.
+All binaries include corresponding `*-sha256.txt` checksums in the [latest release](https://github.com/CodeSageAbhijit/raw-torrent/releases/latest).
 
 ---
 
-## ⚡ Core Features
+## Architecture
 
-- **Turbo Mode**: Disables heavy analytics and intensive geo-computations during high-speed peer flows, ensuring system resources are dedicated entirely to pulling file chunks.
-- **Advanced Piece Visualizations**: See exact bitfield progression matrices mimicking old-school BitTorrent tools but inside a minimal dashboard.
-- **Auto-Tuning Capabilities**: Automatically clamps request volumes and peer bounds preventing local hardware exhaustion depending on user bandwidth patterns.
-- **Session Continuation**: Fully resumable indexing persists in hidden storage caches, maintaining your swarm integrity even during a reboot.
-- **Geospatial Swarm Mapping**: Tracks precisely where all active peer connections are located using IP routing lookups projected on a globe visual.
+RawTorrent separates the BitTorrent engine from every platform UI so speed, memory efficiency, and protocol behavior stay consistent across devices:
 
----
-
-## 🛠️ Development & Build Commands
-
-This project relies purely on standard `npm` infrastructure without Docker or native languages required (besides Node).
-
-### 1. Initial Setup
-Install the necessary package tree. The backend and frontend technically use separate isolation dependencies.
-
-```bash
-# Install root/Next.js/Electron modules
-npm install
-
-# Install the API backend dependencies
-cd rawtorrent_backend
-npm install
-cd ..
-```
-
-### 2. Available Scripts
-
-Run these from the root directory to manage your development workflow:
-
-- **Starts purely the Web UI context** (Helpful for styling work): 
-  ```bash
-  npm run dev
-  ```
-- **Compiles the UI to a standalone application**: 
-  ```bash
-  npm run build
-  ```
-- **Starts the Desktop Application in Development**:
-  ```bash
-  npm run electron:start
-  ```
-- **Production Executable Build (Windows/Mac/Linux)**:
-  Compiles the Node binaries, generates the Webpack tree, copies the backend payloads, and feeds it into `electron-builder` to generate an installer (`.exe`/`.dmg`).
-  ```bash
-  npm run electron:build
-  ```
-
-*(To run the API daemon independently, navigate into `rawtorrent_backend` and run `npm run dev` or `npm run start`).*
+- **`rust_core/`** — Shared native BitTorrent engine built on Rust & `librqbit` crates with hardware-accelerated piece hashing, direct sparse file I/O (no 1-file-per-piece stitching), live BEP-15 UDP tracker scraping, automatic ephemeral port fallback (`os error 48`), and zero silent speed caps.
+- **`app_desktop/`** — Native **GPUI** desktop app for **macOS** and **Windows** sharing `rust_core`.
+- **`app_flutter/`** — **Flutter** Android app (`arm64-v8a`) connected directly to `rust_core` with POSIX-first storage and zero idle notifications.
+- **`website/`** — Release hub and interactive showcase built with React + Vite, automatically pulling `releases/latest` from GitHub.
 
 ---
 
-## 📁 Repository Structure
+## Highlights
+
+- **Two Simple Modes:** *Informative Mode* (live piece map, swarm telemetry, seeding stats, and interactive protocol Learn view) and *UI Off Mode* (minimal `#000000` screen to eliminate rendering overhead while downloading).
+- **Zero Idle Background Overhead:** Closing the app when no download is active terminates cleanly — no lingering seeding or stuck notifications.
+- **Selective Multi-File Downloads:** Pick individual sub-files with category filters (*All / None / Invert / Video / Models & Data*) before or while adding torrents.
+- **Health-Aware Discover:** Searches open datasets, Linux ISOs, and public archives with Safe Search filtering, live seeder/leecher checks, and stall / low-seeder warnings (*Keep Waiting / Remove / Delete*).
+- **Animated In-App Updater:** Streams updates directly inside the app with real byte progress (`MB / total`, `%`, `MB/s`), 4-step verification (*Connect → Download → Verify SHA-256 → Install*), and clean Retry/Close controls.
+- **Safe Delete vs. Remove:** Clear distinction between removing a torrent from the list and permanently deleting its downloaded files from disk.
+
+---
+
+## Measured Load-Test Benchmarks (`v0.2.3`, macOS)
+
+| Scenario | Peak Speed | Live Peers | Memory (RSS) | CPU |
+|---|---|---|---|---|
+| **Ubuntu 24.04.4 (6 GB) + Debian 13.8.0 (~700 MB)** concurrent | **40.75 MB/s** combined (`15.38` + `25.37 MB/s`) | **274** (`119` + `155`) | **~93 MB** total | **13–23%** |
+| **ImageNet-21K-P (259.9 GB sparse)** | 0 B wasted preallocation | — | **20.0 MB** | **0.0–6.5%** |
+
+---
+
+## Repository Structure
 
 ```text
-rawtorrent/
-├── app/                      # Next.js 16 file-based React router
-│   ├── (dashboard)/          # Authenticated/Main GUI components
-│   └── api/                  # Proxy routing to handle backend bridging
-├── components/               # Sharable Radix/Tailwind components (UI Kit)
-├── electron/                 # Electron main process layer
-│   └── main.js               # IPC logic, Express spawning, and window frame setups
-├── lib/                      # Frontend utilities (WebSocket endpoints, auth wrappers)
-├── rawtorrent_backend/       # Independent Tracker and File Daemon
-│   ├── src/
-│   │   ├── routes/           # REST endpoints
-│   │   ├── services/         # Storage layer, Torrent engine loops
-│   │   ├── ws/               # WebSocket broadcasters
-│   │   └── index.ts          # Express startup bootstrap
-│   └── package.json          # Isolated backend dependencies
-├── electron-builder.yml      # Desktop compiler configurations
-└── package.json              # Main project dependencies & script tasks
+raw-torrent/
+├── rust_core/          # Shared UI-agnostic native Rust BitTorrent engine
+├── app_desktop/        # Native GPUI desktop shell (macOS & Windows)
+├── app_flutter/        # Flutter Android app (arm64-v8a)
+├── website/            # Auto-syncing release site (apps.abhijit-kad.dev/rawtorrent)
+├── scripts/            # Packaging helpers (macOS DMG, Android APK)
+└── .github/
+    ├── ISSUE_TEMPLATE/ # Structured Bug Report & Feature Request forms
+    └── workflows/      # CI builds for macOS & Windows release binaries
 ```
 
 ---
 
-## ⚙️ Configuration (.env)
+## Build From Source
 
-The `.env` configuration generally relies on dynamic fallback mechanisms if not hardcoded natively. The primary `.env.local` frontend configuration bridges Electron paths dynamically.
-
-If modifying the backend directly, `rawtorrent_backend/.env` can be configured as follows:
-```dotenv
-PORT=4000
-TORRENT_STORAGE_DIR="Choose specific static mapping paths here if desired"
-DISK_SAFETY_GUARD=true
+### Rust Engine Tests
+```bash
+cargo test -p rawtorrent-core
 ```
 
-*(Note: RawTorrent generally provisions internal temporary paths automatically based on the detected OS).*
+### Desktop App (GPUI — macOS / Windows)
+```bash
+cargo test -p rawtorrent-desktop
+cargo build --release -p rawtorrent-desktop
+```
+
+### Android App (Flutter + ARM64 Rust `.so`)
+```bash
+cd app_flutter
+flutter analyze
+flutter test
+flutter build apk --release --target-platform android-arm64
+```
+
+### Release Website
+```bash
+cd website
+npm install
+npm run build
+```
 
 ---
 
-## 📄 License
+## Reporting Bugs & Requesting Features
 
-MIT © RawTorrent Contributors.
+- [Report a Bug](https://github.com/CodeSageAbhijit/raw-torrent/issues/new?template=bug_report.yml)
+- [Request a Feature](https://github.com/CodeSageAbhijit/raw-torrent/issues/new?template=feature_request.yml)
+
+---
+
+## License
+
+MIT © [Abhijit Kad](https://github.com/CodeSageAbhijit)
