@@ -22,11 +22,15 @@ struct AndroidEngineState {
     engine: Arc<RawTorrentEngine>,
 }
 
-static ENGINE: OnceLock<Mutex<Option<AndroidEngineState>>> = OnceLock::new();
+static ENGINE: OnceLock<Mutex<Option<Arc<AndroidEngineState>>>> = OnceLock::new();
 static LAST_ERROR: OnceLock<Mutex<String>> = OnceLock::new();
 
-fn engine_slot() -> &'static Mutex<Option<AndroidEngineState>> {
+fn engine_slot() -> &'static Mutex<Option<Arc<AndroidEngineState>>> {
     ENGINE.get_or_init(|| Mutex::new(None))
+}
+
+fn clone_engine_state() -> Option<Arc<AndroidEngineState>> {
+    engine_slot().lock().ok().and_then(|g| g.clone())
 }
 
 fn set_last_error(msg: String) {
@@ -134,10 +138,10 @@ pub extern "system" fn Java_com_rawtorrent_app_NativeEngine_nativeInit<'local>(
             match rt.block_on(RawTorrentEngine::new(cfg)) {
                 Ok(engine) => {
                     set_last_error(String::new());
-                    *slot = Some(AndroidEngineState {
+                    *slot = Some(Arc::new(AndroidEngineState {
                         rt,
                         engine: Arc::new(engine),
-                    });
+                    }));
                     Ok(true)
                 }
                 Err(e) => {
@@ -164,8 +168,8 @@ pub extern "system" fn Java_com_rawtorrent_app_NativeEngine_nativeAddMagnet<'loc
     let id = env
         .with_env(|env| -> jni::errors::Result<i64> {
             let uri: String = magnet_uri.try_to_string(env)?;
-            let slot = engine_slot().lock().expect("engine mutex poisoned");
-            let Some(state) = slot.as_ref() else {
+            let Some(state) = clone_engine_state() else {
+                set_last_error("Engine not initialized".into());
                 return Ok(-1);
             };
             let res = state.rt.block_on(state.engine.add_torrent(AddTorrentParams {
@@ -200,8 +204,8 @@ pub extern "system" fn Java_com_rawtorrent_app_NativeEngine_nativeAddTorrentByte
     let id = env
         .with_env(|env| -> jni::errors::Result<i64> {
             let data = env.convert_byte_array(&bytes)?;
-            let slot = engine_slot().lock().expect("engine mutex poisoned");
-            let Some(state) = slot.as_ref() else {
+            let Some(state) = clone_engine_state() else {
+                set_last_error("Engine not initialized".into());
                 return Ok(-1);
             };
             let res = state.rt.block_on(state.engine.add_torrent(AddTorrentParams {
@@ -233,12 +237,19 @@ pub extern "system" fn Java_com_rawtorrent_app_NativeEngine_nativePause<'local>(
     _class: JClass<'local>,
     torrent_id: jlong,
 ) -> jboolean {
-    let slot = engine_slot().lock().expect("engine mutex poisoned");
-    let Some(state) = slot.as_ref() else {
+    if torrent_id < 0 {
+        set_last_error("Invalid torrent ID".into());
+        return JNI_FALSE;
+    }
+    let Some(state) = clone_engine_state() else {
+        set_last_error("Engine not initialized".into());
         return JNI_FALSE;
     };
     match state.rt.block_on(state.engine.pause(torrent_id as usize)) {
-        Ok(()) => JNI_TRUE,
+        Ok(()) => {
+            set_last_error(String::new());
+            JNI_TRUE
+        }
         Err(e) => {
             let msg = format!("Pause failed: {e:#}");
             state.engine.push_event("ERROR", "PAUSE", msg.clone());
@@ -254,13 +265,19 @@ pub extern "system" fn Java_com_rawtorrent_app_NativeEngine_nativeUnpause<'local
     _class: JClass<'local>,
     torrent_id: jlong,
 ) -> jboolean {
-    let slot = engine_slot().lock().expect("engine mutex poisoned");
-    let Some(state) = slot.as_ref() else {
+    if torrent_id < 0 {
+        set_last_error("Invalid torrent ID".into());
+        return JNI_FALSE;
+    }
+    let Some(state) = clone_engine_state() else {
         set_last_error("Engine not initialized".into());
         return JNI_FALSE;
     };
     match state.rt.block_on(state.engine.unpause(torrent_id as usize)) {
-        Ok(()) => JNI_TRUE,
+        Ok(()) => {
+            set_last_error(String::new());
+            JNI_TRUE
+        }
         Err(e) => {
             let msg = format!("Resume failed: {e:#}");
             state.engine.push_event("ERROR", "RESUME", msg.clone());
@@ -275,8 +292,7 @@ pub extern "system" fn Java_com_rawtorrent_app_NativeEngine_nativePauseAll<'loca
     _env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> jint {
-    let slot = engine_slot().lock().expect("engine mutex poisoned");
-    let Some(state) = slot.as_ref() else {
+    let Some(state) = clone_engine_state() else {
         return 0;
     };
     state.rt.block_on(state.engine.pause_all()).unwrap_or(0) as jint
@@ -287,8 +303,7 @@ pub extern "system" fn Java_com_rawtorrent_app_NativeEngine_nativeUnpauseAll<'lo
     _env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> jint {
-    let slot = engine_slot().lock().expect("engine mutex poisoned");
-    let Some(state) = slot.as_ref() else {
+    let Some(state) = clone_engine_state() else {
         return 0;
     };
     state.rt.block_on(state.engine.unpause_all()).unwrap_or(0) as jint
@@ -301,8 +316,11 @@ pub extern "system" fn Java_com_rawtorrent_app_NativeEngine_nativeRemove<'local>
     torrent_id: jlong,
     delete_files: jboolean,
 ) -> jboolean {
-    let slot = engine_slot().lock().expect("engine mutex poisoned");
-    let Some(state) = slot.as_ref() else {
+    if torrent_id < 0 {
+        set_last_error("Invalid torrent ID".into());
+        return JNI_FALSE;
+    }
+    let Some(state) = clone_engine_state() else {
         set_last_error("Engine not initialized".into());
         return JNI_FALSE;
     };
@@ -310,7 +328,10 @@ pub extern "system" fn Java_com_rawtorrent_app_NativeEngine_nativeRemove<'local>
         .rt
         .block_on(state.engine.remove(torrent_id as usize, delete_files))
     {
-        Ok(()) => JNI_TRUE,
+        Ok(()) => {
+            set_last_error(String::new());
+            JNI_TRUE
+        }
         Err(e) => {
             let msg = format!("Remove failed: {e:#}");
             state.engine.push_event("ERROR", "REMOVE", msg.clone());
@@ -330,8 +351,7 @@ pub extern "system" fn Java_com_rawtorrent_app_NativeEngine_nativeUpdateNetwork<
     is_charging: jboolean,
     is_cgnat: jboolean,
 ) {
-    let slot = engine_slot().lock().expect("engine mutex poisoned");
-    let Some(state) = slot.as_ref() else {
+    let Some(state) = clone_engine_state() else {
         return;
     };
     state.engine.update_network_context(NetworkContext {
@@ -360,13 +380,10 @@ pub extern "system" fn Java_com_rawtorrent_app_NativeEngine_nativeSnapshotJson<'
     _class: JClass<'local>,
 ) -> jstring {
     env.with_env(|env| -> jni::errors::Result<jstring> {
-        let json = {
-            let slot = engine_slot().lock().expect("engine mutex poisoned");
-            match slot.as_ref() {
-                Some(state) => serde_json::to_string(&state.engine.snapshot())
-                    .unwrap_or_else(|_| "{\"sessions\":[]}".to_string()),
-                None => "{\"sessions\":[]}".to_string(),
-            }
+        let json = match clone_engine_state() {
+            Some(state) => serde_json::to_string(&state.engine.snapshot())
+                .unwrap_or_else(|_| "{\"sessions\":[]}".to_string()),
+            None => "{\"sessions\":[]}".to_string(),
         };
         Ok(env.new_string(json)?.into_raw())
     })
@@ -380,15 +397,12 @@ pub extern "system" fn Java_com_rawtorrent_app_NativeEngine_nativePeersJson<'loc
     torrent_id: jlong,
 ) -> jstring {
     env.with_env(|env| -> jni::errors::Result<jstring> {
-        let json = {
-            let slot = engine_slot().lock().expect("engine mutex poisoned");
-            match slot.as_ref() {
-                Some(state) => {
-                    serde_json::to_string(&state.engine.peers_detail(torrent_id as usize))
-                        .unwrap_or_else(|_| "[]".to_string())
-                }
-                None => "[]".to_string(),
+        let json = match clone_engine_state() {
+            Some(state) => {
+                serde_json::to_string(&state.engine.peers_detail(torrent_id.max(0) as usize))
+                    .unwrap_or_else(|_| "[]".to_string())
             }
+            None => "[]".to_string(),
         };
         Ok(env.new_string(json)?.into_raw())
     })
@@ -403,17 +417,14 @@ pub extern "system" fn Java_com_rawtorrent_app_NativeEngine_nativePeersJsonAll<'
     include_all: jboolean,
 ) -> jstring {
     env.with_env(|env| -> jni::errors::Result<jstring> {
-        let json = {
-            let slot = engine_slot().lock().expect("engine mutex poisoned");
-            match slot.as_ref() {
-                Some(state) => serde_json::to_string(
-                    &state
-                        .engine
-                        .peers_detail_filtered(torrent_id as usize, include_all),
-                )
-                .unwrap_or_else(|_| "[]".to_string()),
-                None => "[]".to_string(),
-            }
+        let json = match clone_engine_state() {
+            Some(state) => serde_json::to_string(
+                &state
+                    .engine
+                    .peers_detail_filtered(torrent_id.max(0) as usize, include_all),
+            )
+            .unwrap_or_else(|_| "[]".to_string()),
+            None => "[]".to_string(),
         };
         Ok(env.new_string(json)?.into_raw())
     })
@@ -428,24 +439,21 @@ pub extern "system" fn Java_com_rawtorrent_app_NativeEngine_nativePieceMapBytes<
     torrent_id: jlong,
 ) -> jni::sys::jbyteArray {
     env.with_env(|env| -> jni::errors::Result<jni::sys::jbyteArray> {
-        let bytes = {
-            let slot = engine_slot().lock().expect("engine mutex poisoned");
-            slot.as_ref()
-                .and_then(|s| s.engine.piece_map_snapshot(torrent_id as usize))
-                .map(|m| {
-                    let mut buf = Vec::with_capacity(16 + m.bytes.len() + m.inflight.len() * 4);
-                    buf.extend_from_slice(&m.total_pieces.to_le_bytes());
-                    buf.extend_from_slice(&m.piece_length.to_le_bytes());
-                    buf.extend_from_slice(&(m.bytes.len() as u32).to_le_bytes());
-                    buf.extend_from_slice(&(m.inflight.len() as u32).to_le_bytes());
-                    buf.extend_from_slice(&m.bytes);
-                    for idx in &m.inflight {
-                        buf.extend_from_slice(&idx.to_le_bytes());
-                    }
-                    buf
-                })
-                .unwrap_or_default()
-        };
+        let bytes = clone_engine_state()
+            .and_then(|s| s.engine.piece_map_snapshot(torrent_id.max(0) as usize))
+            .map(|m| {
+                let mut buf = Vec::with_capacity(16 + m.bytes.len() + m.inflight.len() * 4);
+                buf.extend_from_slice(&m.total_pieces.to_le_bytes());
+                buf.extend_from_slice(&m.piece_length.to_le_bytes());
+                buf.extend_from_slice(&(m.bytes.len() as u32).to_le_bytes());
+                buf.extend_from_slice(&(m.inflight.len() as u32).to_le_bytes());
+                buf.extend_from_slice(&m.bytes);
+                for idx in &m.inflight {
+                    buf.extend_from_slice(&idx.to_le_bytes());
+                }
+                buf
+            })
+            .unwrap_or_default();
         Ok(env.byte_array_from_slice(&bytes)?.into_raw())
     })
     .resolve::<LogErrorAndDefault>()
@@ -458,13 +466,10 @@ pub extern "system" fn Java_com_rawtorrent_app_NativeEngine_nativeEventsJson<'lo
     since_seq: jlong,
 ) -> jstring {
     env.with_env(|env| -> jni::errors::Result<jstring> {
-        let json = {
-            let slot = engine_slot().lock().expect("engine mutex poisoned");
-            match slot.as_ref() {
-                Some(state) => serde_json::to_string(&state.engine.recent_events(since_seq.max(0) as u64))
-                    .unwrap_or_else(|_| "[]".to_string()),
-                None => "[]".to_string(),
-            }
+        let json = match clone_engine_state() {
+            Some(state) => serde_json::to_string(&state.engine.recent_events(since_seq.max(0) as u64))
+                .unwrap_or_else(|_| "[]".to_string()),
+            None => "[]".to_string(),
         };
         Ok(env.new_string(json)?.into_raw())
     })
@@ -478,17 +483,14 @@ pub extern "system" fn Java_com_rawtorrent_app_NativeEngine_nativeFilesJson<'loc
     torrent_id: jlong,
 ) -> jstring {
     env.with_env(|env| -> jni::errors::Result<jstring> {
-        let json = {
-            let slot = engine_slot().lock().expect("engine mutex poisoned");
-            match slot.as_ref() {
-                Some(state) => state
-                    .engine
-                    .list_files(torrent_id as usize)
-                    .ok()
-                    .and_then(|files| serde_json::to_string(&files).ok())
-                    .unwrap_or_else(|| "[]".to_string()),
-                None => "[]".to_string(),
-            }
+        let json = match clone_engine_state() {
+            Some(state) => state
+                .engine
+                .list_files(torrent_id.max(0) as usize)
+                .ok()
+                .and_then(|files| serde_json::to_string(&files).ok())
+                .unwrap_or_else(|| "[]".to_string()),
+            None => "[]".to_string(),
         };
         Ok(env.new_string(json)?.into_raw())
     })
@@ -515,8 +517,11 @@ pub extern "system" fn Java_com_rawtorrent_app_NativeEngine_nativeSetSelectedFil
             return JNI_FALSE;
         }
     };
-    let slot = engine_slot().lock().expect("engine mutex poisoned");
-    let Some(state) = slot.as_ref() else {
+    if torrent_id < 0 {
+        set_last_error("Invalid torrent ID".into());
+        return JNI_FALSE;
+    }
+    let Some(state) = clone_engine_state() else {
         set_last_error("Engine not initialized".into());
         return JNI_FALSE;
     };
@@ -524,7 +529,10 @@ pub extern "system" fn Java_com_rawtorrent_app_NativeEngine_nativeSetSelectedFil
         .rt
         .block_on(state.engine.set_selected_files(torrent_id as usize, parsed))
     {
-        Ok(()) => JNI_TRUE,
+        Ok(()) => {
+            set_last_error(String::new());
+            JNI_TRUE
+        }
         Err(e) => {
             let msg = format!("Update selected files failed: {e:#}");
             state.engine.push_event("ERROR", "FILES", msg.clone());
@@ -540,13 +548,10 @@ pub extern "system" fn Java_com_rawtorrent_app_NativeEngine_nativeLimitsJson<'lo
     _class: JClass<'local>,
 ) -> jstring {
     env.with_env(|env| -> jni::errors::Result<jstring> {
-        let json = {
-            let slot = engine_slot().lock().expect("engine mutex poisoned");
-            match slot.as_ref() {
-                Some(state) => serde_json::to_string(&state.engine.effective_limits())
-                    .unwrap_or_else(|_| "{}".to_string()),
-                None => "{}".to_string(),
-            }
+        let json = match clone_engine_state() {
+            Some(state) => serde_json::to_string(&state.engine.effective_limits())
+                .unwrap_or_else(|_| "{}".to_string()),
+            None => "{}".to_string(),
         };
         Ok(env.new_string(json)?.into_raw())
     })
@@ -562,8 +567,7 @@ pub extern "system" fn Java_com_rawtorrent_app_NativeEngine_nativeSetCustomLimit
     max_peers: jint,
     max_pipeline_blocks: jint,
 ) {
-    let slot = engine_slot().lock().expect("engine mutex poisoned");
-    let Some(state) = slot.as_ref() else {
+    let Some(state) = clone_engine_state() else {
         return;
     };
     state.engine.set_custom_limits(
@@ -581,19 +585,15 @@ pub extern "system" fn Java_com_rawtorrent_app_NativeEngine_nativeBitfieldBytes<
     torrent_id: jlong,
 ) -> jni::sys::jbyteArray {
     env.with_env(|env| -> jni::errors::Result<jni::sys::jbyteArray> {
-        let bytes = {
-            let slot = engine_slot().lock().expect("engine mutex poisoned");
-            slot.as_ref()
-                .and_then(|s| s.engine.piece_bitfield(torrent_id as usize))
-                .map(|b| {
-                    // Header: 4 bytes LE total_pieces followed by packed bitfield bytes.
-                    let mut buf = Vec::with_capacity(4 + b.bytes.len());
-                    buf.extend_from_slice(&b.total_pieces.to_le_bytes());
-                    buf.extend_from_slice(&b.bytes);
-                    buf
-                })
-                .unwrap_or_default()
-        };
+        let bytes = clone_engine_state()
+            .and_then(|s| s.engine.piece_bitfield(torrent_id.max(0) as usize))
+            .map(|b| {
+                let mut buf = Vec::with_capacity(4 + b.bytes.len());
+                buf.extend_from_slice(&b.total_pieces.to_le_bytes());
+                buf.extend_from_slice(&b.bytes);
+                buf
+            })
+            .unwrap_or_default();
         Ok(env.byte_array_from_slice(&bytes)?.into_raw())
     })
     .resolve::<LogErrorAndDefault>()
@@ -605,8 +605,7 @@ pub extern "system" fn Java_com_rawtorrent_app_NativeEngine_nativeSetProfile<'lo
     _class: JClass<'local>,
     profile: jint,
 ) {
-    let slot = engine_slot().lock().expect("engine mutex poisoned");
-    let Some(state) = slot.as_ref() else {
+    let Some(state) = clone_engine_state() else {
         return;
     };
     let p = match profile {

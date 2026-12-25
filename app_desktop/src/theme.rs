@@ -165,6 +165,74 @@ pub fn fmt_eta(eta_secs: Option<u64>, finished: bool, paused: bool) -> String {
     }
 }
 
+pub fn fmt_eta_with_stall(
+    eta_secs: Option<u64>,
+    finished: bool,
+    paused: bool,
+    stall_status: &str,
+    stall_secs: u64,
+) -> String {
+    if finished {
+        return "Done".to_string();
+    }
+    if paused {
+        return "Paused".to_string();
+    }
+    match stall_status {
+        "no_seeders" => "No seeders".to_string(),
+        "no_peers" => "No peers yet".to_string(),
+        "stalled" => format!("Stalled ({})", fmt_elapsed(stall_secs)),
+        "error" => "Error".to_string(),
+        _ => fmt_eta(eta_secs, false, false),
+    }
+}
+
+pub fn stall_warning_info(
+    stall_status: &str,
+    stall_secs: u64,
+    live_seeders: u32,
+    error_message: Option<&str>,
+) -> Option<(String, bool)> {
+    match stall_status {
+        "no_seeders" => Some((
+            format!(
+                "No seeders online for {} — this torrent looks dead. You can keep waiting or delete it.",
+                fmt_elapsed(stall_secs)
+            ),
+            true,
+        )),
+        "no_peers" => Some((
+            format!(
+                "No peers found after {} — try waiting briefly, or remove/delete if it stays stuck.",
+                fmt_elapsed(stall_secs)
+            ),
+            false,
+        )),
+        "stalled" => Some((
+            format!(
+                "No data received for {} — peer swarm is stalled.",
+                fmt_elapsed(stall_secs)
+            ),
+            true,
+        )),
+        "low_seeders" => Some((
+            format!(
+                "Low seeders ({} online) — download may be very slow or stop unexpectedly.",
+                live_seeders
+            ),
+            false,
+        )),
+        "error" => Some((
+            error_message
+                .filter(|m| !m.is_empty())
+                .unwrap_or("Torrent hit an engine error.")
+                .to_string(),
+            true,
+        )),
+        _ => None,
+    }
+}
+
 pub fn fmt_session_timing(elapsed_secs: u64, eta_secs: Option<u64>, finished: bool, paused: bool) -> String {
     let e = fmt_elapsed(elapsed_secs);
     if finished {

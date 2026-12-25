@@ -16,6 +16,7 @@ class NowDownloadingSheet extends StatefulWidget {
   final VoidCallback onTogglePause;
   final VoidCallback onExport;
   final VoidCallback onAskRemove;
+  final ValueChanged<String>? onToast;
   final int initialMode;
 
   const NowDownloadingSheet({
@@ -26,6 +27,7 @@ class NowDownloadingSheet extends StatefulWidget {
     required this.onTogglePause,
     required this.onExport,
     required this.onAskRemove,
+    this.onToast,
     this.initialMode = 0,
   });
 
@@ -42,6 +44,7 @@ class _NowDownloadingSheetState extends State<NowDownloadingSheet> {
   bool _filesLoaded = false;
   bool _savingFiles = false;
   String? _filesError;
+  bool _stallSnoozed = false;
   Timer? _timer;
 
   @override
@@ -147,21 +150,26 @@ class _NowDownloadingSheetState extends State<NowDownloadingSheet> {
                     2 => _buildPartsOverlay(),
                     3 => _buildPeopleOverlay(),
                     4 => _buildFilesOverlay(),
-                    _ => Center(
+                    _ => LayoutBuilder(
                         key: const ValueKey('art'),
-                        child: AnimatedScale(
-                          duration: const Duration(milliseconds: 360),
-                          curve: Curves.easeOutBack,
-                          scale: downloading ? 1.0 : 0.86,
-                          child: AlbumCoverArt(
-                            seed: s.name,
-                            size: 264,
-                            radius: 22,
-                            isActive: downloading && s.downloadMbps > 0.05,
-                            isFinished: s.finished,
-                            bigShadow: true,
-                          ),
-                        ),
+                        builder: (_, c) {
+                          final artSize = math.min(264.0, math.min(c.maxWidth * 0.78, c.maxHeight * 0.92)).clamp(120.0, 264.0);
+                          return Center(
+                            child: AnimatedScale(
+                              duration: const Duration(milliseconds: 360),
+                              curve: Curves.easeOutBack,
+                              scale: downloading ? 1.0 : 0.86,
+                              child: AlbumCoverArt(
+                                seed: s.name,
+                                size: artSize,
+                                radius: 22,
+                                isActive: downloading && s.downloadMbps > 0.05,
+                                isFinished: s.finished,
+                                bigShadow: true,
+                              ),
+                            ),
+                          );
+                        },
                       ),
                   },
                 ),
@@ -227,7 +235,16 @@ class _NowDownloadingSheetState extends State<NowDownloadingSheet> {
                 children: [
                   Text('${fmtElapsed(s.elapsedSecs)} elapsed', style: musicStyle(color: const Color(0xCCFFFFFF), size: 12, weight: FontWeight.w600, tabular: true)),
                   Text('${s.progressPct.toStringAsFixed(1)}%', style: musicStyle(color: const Color(0xFFFFFFFF), size: 12, weight: FontWeight.w700, tabular: true)),
-                  Text(fmtEta(s.etaSecs, finished: s.finished, paused: s.isPaused), style: musicStyle(color: const Color(0xCCFFFFFF), size: 12, weight: FontWeight.w600, tabular: true)),
+                  Text(
+                    fmtEtaWithStall(
+                      s.etaSecs,
+                      finished: s.finished,
+                      paused: s.isPaused,
+                      stallStatus: s.stallStatus,
+                      stallSecs: s.stallSecs,
+                    ),
+                    style: musicStyle(color: const Color(0xCCFFFFFF), size: 12, weight: FontWeight.w600, tabular: true),
+                  ),
                 ],
               ),
               const SizedBox(height: 3),
@@ -238,7 +255,65 @@ class _NowDownloadingSheetState extends State<NowDownloadingSheet> {
                   Text(fmtRemainingMinus(s.totalBytes, s.downloadedBytes), style: musicStyle(color: const Color(0x88FFFFFF), size: 11, tabular: true)),
                 ],
               ),
-              const SizedBox(height: 22),
+              const SizedBox(height: 14),
+              if (!s.finished && !s.isPaused && !_stallSnoozed)
+                Builder(
+                  builder: (_) {
+                    final warn = stallWarningInfo(
+                      stallStatus: s.stallStatus,
+                      stallSecs: s.stallSecs,
+                      liveSeeders: s.liveSeeders,
+                      errorMessage: s.errorMessage,
+                    );
+                    if (warn == null) return const SizedBox.shrink();
+                    final accent = warn.$2 ? const Color(0xFFFF6961) : const Color(0xFFFFD60A);
+                    return Container(
+                      margin: const EdgeInsets.only(bottom: 12),
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                      decoration: BoxDecoration(
+                        color: warn.$2 ? const Color(0x33FA2D48) : const Color(0x2EFF9F0A),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: accent.withValues(alpha: 0.7)),
+                      ),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              '⚠ ${warn.$1}',
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: musicStyle(color: accent, size: 11.5, weight: FontWeight.w700),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          GestureDetector(
+                            onTap: () => setState(() => _stallSnoozed = true),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+                              decoration: BoxDecoration(
+                                color: const Color(0x33FFFFFF),
+                                borderRadius: BorderRadius.circular(999),
+                              ),
+                              child: Text('Wait', style: musicStyle(color: const Color(0xFFFFFFFF), size: 11, weight: FontWeight.w800)),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          GestureDetector(
+                            onTap: widget.onAskRemove,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFFFA2D48),
+                                borderRadius: BorderRadius.circular(999),
+                              ),
+                              child: Text('Delete', style: musicStyle(color: const Color(0xFFFFFFFF), size: 11, weight: FontWeight.w800)),
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
 
               // Big Apple Music Transport Controls
               Row(
@@ -285,30 +360,30 @@ class _NowDownloadingSheetState extends State<NowDownloadingSheet> {
               ),
               const SizedBox(height: 22),
 
-              // Bottom Apple Music mode pills (Live Story = Lyrics button!)
-              Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  _BottomTogglePill('Story', _mode == 1, () => setState(() => _mode = _mode == 1 ? 0 : 1)),
-                  const SizedBox(width: 12),
-                  _BottomTogglePill('Parts', _mode == 2, () {
-                    setState(() => _mode = _mode == 2 ? 0 : 2);
-                    _poll();
-                  }),
-                  const SizedBox(width: 12),
-                  _BottomTogglePill('People', _mode == 3, () {
-                    setState(() => _mode = _mode == 3 ? 0 : 3);
-                    _poll();
-                  }),
-                  const SizedBox(width: 10),
-                  _BottomTogglePill('Files', _mode == 4, () {
-                    setState(() {
-                      _mode = _mode == 4 ? 0 : 4;
-                      _filesLoaded = false;
-                    });
-                    _poll();
-                  }),
-                ],
+              // Bottom Apple Music mode pills (scrollable on narrow phones!)
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    _BottomTogglePill('Story', _mode == 1, () => setState(() => _mode = _mode == 1 ? 0 : 1)),
+                    const SizedBox(width: 10),
+                    _BottomTogglePill('Parts', _mode == 2, () {
+                      setState(() => _mode = _mode == 2 ? 0 : 2);
+                      _poll();
+                    }),
+                    const SizedBox(width: 10),
+                    _BottomTogglePill('People', _mode == 3, () {
+                      setState(() => _mode = _mode == 3 ? 0 : 3);
+                      _poll();
+                    }),
+                    const SizedBox(width: 10),
+                    _BottomTogglePill('Files', _mode == 4, () {
+                      setState(() => _mode = _mode == 4 ? 0 : 4);
+                      _poll();
+                    }),
+                  ],
+                ),
               ),
             ],
           ),
@@ -534,7 +609,10 @@ class _NowDownloadingSheetState extends State<NowDownloadingSheet> {
                             _filesError = err.isNotEmpty ? err : 'Could not update file selection.';
                           }
                         });
-                        if (ok) _poll();
+                        if (ok) {
+                          widget.onToast?.call('Updated: downloading ${sorted.length} file(s)');
+                          _poll();
+                        }
                       },
                 child: Container(
                   padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 6),

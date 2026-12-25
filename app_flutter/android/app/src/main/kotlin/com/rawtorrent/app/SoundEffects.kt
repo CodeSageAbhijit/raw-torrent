@@ -110,10 +110,16 @@ object SoundEffects {
             }
 
             val mp = MediaPlayer()
-            mp.setAudioAttributes(attrs)
-            mp.setVolume(1.0f, 1.0f)
-            mp.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
-            afd.close()
+            try {
+                mp.setAudioAttributes(attrs)
+                mp.setVolume(1.0f, 1.0f)
+                afd.use { fd ->
+                    mp.setDataSource(fd.fileDescriptor, fd.startOffset, fd.length)
+                }
+            } catch (t: Throwable) {
+                try { mp.release() } catch (_: Throwable) { }
+                throw t
+            }
             mp.setOnPreparedListener { player ->
                 try {
                     Log.i(TAG, "Starting narration act=$act duration=${player.duration}ms")

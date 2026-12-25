@@ -123,12 +123,16 @@ class SearchBatch {
   final int archiveTotal;
   final int archiveLoaded;
   final QueryIntent detectedIntent;
+  final int filteredAdult;
+  final String? archiveError;
   const SearchBatch({
     required this.items,
     required this.academicMatches,
     required this.archiveTotal,
     required this.archiveLoaded,
     this.detectedIntent = QueryIntent.general,
+    this.filteredAdult = 0,
+    this.archiveError,
   });
 }
 
@@ -270,6 +274,75 @@ String _cleanText(String raw) => _unescapeXml(raw.replaceAll(RegExp(r'<[^>]*>'),
     .replaceAll(RegExp(r'\s+'), ' ')
     .trim();
 
+bool _containsWord(String hay, String needle) {
+  if (needle.isEmpty) return false;
+  var start = 0;
+  while (true) {
+    final pos = hay.indexOf(needle, start);
+    if (pos < 0) return false;
+    final end = pos + needle.length;
+    final leftOk = pos == 0 || !RegExp(r'[a-z0-9]').hasMatch(hay[pos - 1]);
+    final rightOk = end == hay.length || !RegExp(r'[a-z0-9]').hasMatch(hay[end]);
+    if (leftOk && rightOk) return true;
+    start = pos + 1;
+  }
+}
+
+bool _isExplicitContent(String title, String desc, String subjects, String collections) {
+  final hay = '$title $desc $subjects $collections'.toLowerCase();
+  const brandKeys = [
+    'pornhub', 'xvideos', 'xhamster', 'brazzers', 'onlyfans', 'redtube',
+    'youporn', 'chaturbate', 'stripchat', 'camsoda', 'xnxx', 'pornography',
+    'hentai', 'bangbros', 'naughtyamerica', 'realitykings', 'hardcore porn',
+    'sex tape',
+  ];
+  if (brandKeys.any(hay.contains)) return true;
+  const wordFlags = ['porn', 'nsfw', 'xxx', 'erotica', 'adult video'];
+  if (wordFlags.any((w) => _containsWord(hay, w))) return true;
+  final colLc = collections.toLowerCase();
+  return const ['adult', 'nsfw', 'erotica', 'porn'].any((c) => _containsWord(colLc, c));
+}
+
+String _cleanDescriptionText(String raw) {
+  final stripped = _cleanText(raw);
+  if (stripped.isEmpty) return stripped;
+  const spamMarkers = [
+    'hellofresh.com', 'squarespace.com', 'nordvpn.com', 'raid shadow legends',
+    'manscaped.com', 'expressvpn.com', 'surfshark.com', 'audible.com/',
+    'brilliant.org/', 'skillshare.com/', 'use code ', 'promo code ',
+    'first box ships free', '50% off', '60% off',
+    'click the link in the description', 'this video is sponsored by', 'sponsored by ',
+  ];
+  final kept = <String>[];
+  var start = 0;
+  for (var i = 0; i < stripped.length; i++) {
+    final ch = stripped[i];
+    final nextBoundary = i + 1 == stripped.length || stripped[i + 1].trim().isEmpty;
+    final isEnd = (ch == '.' || ch == '!' || ch == '?') && nextBoundary;
+    if (isEnd || i + 1 == stripped.length) {
+      final part = stripped.substring(start, i + 1).trim();
+      start = i + 1;
+      if (part.isEmpty) continue;
+      final low = part.toLowerCase();
+      final isSpam = spamMarkers.any(low.contains) ||
+          (low.startsWith('go to http') && (low.contains('off') || low.contains('code')));
+      if (!isSpam) kept.add(part);
+    }
+  }
+  return kept.join(' ').trim();
+}
+
+String _escapeLuceneToken(String raw) {
+  var t = raw.trim();
+  while (t.startsWith('-')) {
+    t = t.substring(1);
+  }
+  if (t.isEmpty) return '';
+  final up = t.toUpperCase();
+  if (up == 'AND' || up == 'OR' || up == 'NOT' || up == 'TO') return '"$t"';
+  return t;
+}
+
 double wilsonLowerBound(int seeders, int leechers) {
   final n = (seeders + leechers).toDouble();
   if (n <= 0) return 0.0;
@@ -306,6 +379,8 @@ QueryIntent classifyQueryIntent(String query, String categoryFilter) {
       return QueryIntent.llmOrModel;
     case 'Datasets':
       return QueryIntent.dataset;
+    case 'Courses':
+      return QueryIntent.videoOrMovie;
     case 'Books':
       return QueryIntent.book;
     case 'Open Movies':
@@ -317,23 +392,32 @@ QueryIntent classifyQueryIntent(String query, String categoryFilter) {
       return QueryIntent.softwareOrOs;
   }
   final q = query.toLowerCase();
-  bool has(List<String> keys) => keys.any(q.contains);
-  if (has(['gguf', 'llm', 'llama', 'qwen', 'gemma', 'mistral', 'mixtral', 'deepseek', 'lora', 'safetensors', 'stable diffusion', 'whisper', 'flux', 'weights', '7b', '8b', '14b', '30b', '32b', '70b', 'q4_k', 'q5_k', 'q6_k', 'q8_0', 'fp16', 'bf16', 'model', 'gpt', 'bert', 'phi-'])) {
+  bool hasWord(List<String> keys) => keys.any((k) => _containsWord(q, k));
+  if (q.contains('stable diffusion') ||
+      q.contains('phi-2') ||
+      q.contains('phi-3') ||
+      q.contains('phi-4') ||
+      hasWord([
+        'gguf', 'llm', 'llama', 'qwen', 'gemma', 'mistral', 'mixtral', 'deepseek',
+        'lora', 'safetensors', 'whisper', 'flux', 'weights',
+        '7b', '8b', '14b', '30b', '32b', '70b', 'q4_k_m', 'q4_k_s', 'q5_k_m', 'q6_k', 'q8_0',
+        'fp16', 'bf16', 'model', 'gpt', 'bert',
+      ])) {
     return QueryIntent.llmOrModel;
   }
-  if (has(['dataset', 'corpus', 'mnist', 'coco', 'imagenet', 'parquet', 'jsonl', 'csv', 'benchmark'])) {
+  if (hasWord(['dataset', 'corpus', 'mnist', 'coco', 'imagenet', 'parquet', 'jsonl', 'csv', 'benchmark'])) {
     return QueryIntent.dataset;
   }
-  if (has(['iso', 'linux', 'ubuntu', 'debian', 'fedora', 'arch', 'kali', 'mint', 'installer'])) {
+  if (hasWord(['iso', 'linux', 'ubuntu', 'debian', 'fedora', 'arch', 'kali', 'mint', 'installer'])) {
     return QueryIntent.softwareOrOs;
   }
-  if (has(['book', 'ebook', 'pdf', 'epub', 'paper', 'arxiv', 'textbook', 'guide', 'manual'])) {
+  if (hasWord(['book', 'ebook', 'pdf', 'epub', 'paper', 'arxiv', 'textbook', 'guide', 'manual'])) {
     return QueryIntent.book;
   }
-  if (has(['audiobook', 'podcast', 'flac', 'mp3', 'album', 'audio', 'music'])) {
+  if (hasWord(['audiobook', 'podcast', 'flac', 'mp3', 'album', 'audio', 'music'])) {
     return QueryIntent.audio;
   }
-  if (has(['movie', 'film', '4k', '1080p', '720p', 'video', 'documentary', 'lecture', 'course'])) {
+  if (hasWord(['movie', 'film', '4k', '1080p', '720p', 'video', 'documentary', 'lecture', 'course', 'courses'])) {
     return QueryIntent.videoOrMovie;
   }
   return QueryIntent.general;
@@ -345,7 +429,7 @@ List<String> extractFormatTags(String title, String desc) {
   const map = [
     ('gguf', 'GGUF'), ('safetensors', 'safetensors'), ('lora', 'LoRA'),
     ('q4_k_m', 'Q4_K_M'), ('q4_k_s', 'Q4_K_S'), ('q5_k_m', 'Q5_K_M'),
-    ('q6_k', 'Q6_K'), ('q8_0', 'Q8_0'), ('_q8', 'Q8'),
+    ('q6_k', 'Q6_K'), ('q8_0', 'Q8_0'),
     ('f16', 'FP16'), ('fp16', 'FP16'), ('bf16', 'BF16'),
     ('iso', 'ISO'), ('pdf', 'PDF'), ('epub', 'EPUB'),
     ('flac', 'FLAC'), ('mp3', 'MP3'), ('parquet', 'Parquet'),
@@ -353,7 +437,8 @@ List<String> extractFormatTags(String title, String desc) {
     ('1080p', '1080p'), ('sha-256', 'SHA-256'),
   ];
   for (final (pat, label) in map) {
-    if (hay.contains(pat) && !tags.contains(label)) {
+    final hit = pat == 'sha-256' ? hay.contains(pat) : _containsWord(hay, pat);
+    if (hit && !tags.contains(label)) {
       tags.add(label);
       if (tags.length >= 4) break;
     }
@@ -386,17 +471,17 @@ List<String> extractFormatTags(String title, String desc) {
   final wrongType = switch (intent) {
     QueryIntent.llmOrModel => category != 'LLMs & AI' &&
         category != 'Datasets' &&
-        !hay.contains('gguf') &&
-        !hay.contains('safetensors') &&
-        !hay.contains('lora') &&
-        !hay.contains('model'),
+        !_containsWord(hay, 'gguf') &&
+        !_containsWord(hay, 'safetensors') &&
+        !_containsWord(hay, 'lora') &&
+        !_containsWord(hay, 'model'),
     QueryIntent.softwareOrOs =>
-      category != 'Linux ISOs' && category != 'Software' && !hay.contains('iso'),
-    QueryIntent.dataset => category != 'Datasets' && category != 'LLMs & AI',
+      category != 'Linux ISOs' && category != 'Software' && !_containsWord(hay, 'iso'),
+    QueryIntent.dataset => category != 'Datasets' && category != 'LLMs & AI' && category != 'Courses',
     QueryIntent.book =>
-      category != 'Books' && !hay.contains('pdf') && !hay.contains('epub'),
+      category != 'Books' && category != 'Courses' && !_containsWord(hay, 'pdf') && !_containsWord(hay, 'epub'),
     QueryIntent.audio => category != 'Audio',
-    QueryIntent.videoOrMovie => category != 'Open Movies',
+    QueryIntent.videoOrMovie => category != 'Open Movies' && category != 'Courses',
     QueryIntent.general => false,
   };
   if (wrongType) {
@@ -601,10 +686,15 @@ class TorrentSearchService {
       final sizeBytes = int.tryParse((_tag(block, 'size') ?? '0').trim()) ?? 0;
       final titleLc = title.toLowerCase();
       final descLc = desc.toLowerCase();
-      final isAi = _llmKeywords.any((k) => titleLc.contains(k) || descLc.contains(k));
+      final isAi = titleLc.contains('stable diffusion') ||
+          descLc.contains('stable diffusion') ||
+          titleLc.contains('phi-3') ||
+          _llmKeywords.any((k) => _containsWord(titleLc, k) || _containsWord(descLc, k));
       final displayCat = isAi
           ? 'LLMs & AI'
-          : (category.toLowerCase() == 'paper' ? 'Books' : 'Datasets');
+          : (category.toLowerCase() == 'paper'
+              ? 'Books'
+              : (category.toLowerCase() == 'course' ? 'Courses' : 'Datasets'));
 
       out.add(_AcademicEntry(
         title: title,
@@ -638,52 +728,69 @@ class TorrentSearchService {
   ) async {
     final result = <String, (int, int, int)>{};
     RawDatagramSocket? sock;
+    StreamSubscription<RawSocketEvent>? sub;
     try {
       final addrs = await InternetAddress.lookup(host).timeout(const Duration(seconds: 2));
       final target = addrs.where((a) => a.type == InternetAddressType.IPv4).firstOrNull;
       if (target == null) return result;
       sock = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
 
-      Future<Uint8List?> waitPacket(Duration timeout) async {
-        final c = Completer<Uint8List?>();
-        StreamSubscription<RawSocketEvent>? sub;
-        final timer = Timer(timeout, () {
-          sub?.cancel();
-          if (!c.isCompleted) c.complete(null);
-        });
-        sub = sock!.listen((ev) {
-          if (ev == RawSocketEvent.read) {
-            final dg = sock!.receive();
-            if (dg != null && !c.isCompleted) {
-              timer.cancel();
-              sub?.cancel();
-              c.complete(dg.data);
+      // Single-subscription socket: attach ONE listener and buffer incoming packets.
+      final packetQueue = <Uint8List>[];
+      Completer<Uint8List?>? waiter;
+      sub = sock.listen((ev) {
+        if (ev == RawSocketEvent.read) {
+          final dg = sock?.receive();
+          if (dg != null) {
+            final w = waiter;
+            if (w != null && !w.isCompleted) {
+              waiter = null;
+              w.complete(dg.data);
+            } else {
+              packetQueue.add(dg.data);
             }
           }
+        }
+      });
+
+      Future<Uint8List?> waitPacket(Duration timeout) async {
+        if (packetQueue.isNotEmpty) return packetQueue.removeAt(0);
+        final c = Completer<Uint8List?>();
+        waiter = c;
+        final timer = Timer(timeout, () {
+          if (identical(waiter, c)) waiter = null;
+          if (!c.isCompleted) c.complete(null);
         });
-        return c.future;
+        final data = await c.future;
+        timer.cancel();
+        return data;
       }
+
+      final rng = math.Random.secure();
+      final connTx = rng.nextInt(0x7FFFFFFF) | 1;
 
       // BEP-15 connect
       final connReq = ByteData(16)
         ..setUint64(0, 0x41727101980)
         ..setUint32(8, 0)
-        ..setUint32(12, 0x52415754);
+        ..setUint32(12, connTx);
       sock.send(connReq.buffer.asUint8List(), target, port);
       final connResp = await waitPacket(const Duration(milliseconds: 1600));
       if (connResp == null || connResp.length < 16) return result;
       final cbd = ByteData.sublistView(connResp);
-      if (cbd.getUint32(0) != 0) return result;
+      if (cbd.getUint32(0) != 0 || cbd.getUint32(4) != connTx) return result;
       final connId = connResp.sublist(8, 16);
 
-      var tx = 1;
+      var tx = (connTx + 1) & 0x7FFFFFFF;
       for (var off = 0; off < hashes.length; off += 74) {
         final chunk = hashes.sublist(off, math.min(off + 74, hashes.length));
         final valid = <String>[];
+        final reqTx = tx;
+        tx = (tx + 1) & 0x7FFFFFFF;
         final bb = BytesBuilder(copy: false)..add(connId);
         final hdr = ByteData(8)
           ..setUint32(0, 2) // scrape
-          ..setUint32(4, tx++);
+          ..setUint32(4, reqTx);
         bb.add(hdr.buffer.asUint8List());
         for (final h in chunk) {
           final raw = _hexTo20(h);
@@ -697,7 +804,7 @@ class TorrentSearchService {
         final resp = await waitPacket(const Duration(milliseconds: 1800));
         if (resp == null || resp.length < 8) continue;
         final rbd = ByteData.sublistView(resp);
-        if (rbd.getUint32(0) != 2) continue;
+        if (rbd.getUint32(0) != 2 || rbd.getUint32(4) != reqTx) continue;
         final count = math.min((resp.length - 8) ~/ 12, valid.length);
         for (var i = 0; i < count; i++) {
           final p = 8 + i * 12;
@@ -709,6 +816,7 @@ class TorrentSearchService {
       }
     } catch (_) {
     } finally {
+      await sub?.cancel();
       sock?.close();
     }
     return result;
@@ -785,21 +893,67 @@ class TorrentSearchService {
       return val;
     }
 
+    bool skipValue() {
+      if (i >= data.length) return false;
+      final b = data[i];
+      if (b == 0x69) {
+        i++;
+        while (i < data.length && data[i] != 0x65) {
+          i++;
+        }
+        if (i >= data.length) return false;
+        i++;
+        return true;
+      } else if (b == 0x6c) {
+        i++;
+        while (i < data.length && data[i] != 0x65) {
+          if (!skipValue()) return false;
+        }
+        if (i >= data.length) return false;
+        i++;
+        return true;
+      } else if (b == 0x64) {
+        i++;
+        while (i < data.length && data[i] != 0x65) {
+          if (readBytes() == null || !skipValue()) return false;
+        }
+        if (i >= data.length) return false;
+        i++;
+        return true;
+      } else if (b >= 0x30 && b <= 0x39) {
+        return readBytes() != null;
+      }
+      return false;
+    }
+
     while (i < data.length && data[i] != 0x65) {
       final hashBytes = readBytes();
       if (hashBytes == null || hashBytes.length != 20 || i >= data.length || data[i] != 0x64) break;
       i++;
       var complete = 0, downloaded = 0, incomplete = 0;
+      var okEntry = true;
       while (i < data.length && data[i] != 0x65) {
         final kb = readBytes();
         if (kb == null) return out;
         final key = ascii.decode(kb, allowInvalid: true);
-        final v = readUint();
-        if (v == null) break;
-        if (key == 'complete') complete = v;
-        if (key == 'downloaded') downloaded = v;
-        if (key == 'incomplete') incomplete = v;
+        if (key == 'complete' || key == 'downloaded' || key == 'incomplete') {
+          final v = readUint();
+          if (v != null) {
+            if (key == 'complete') complete = v;
+            if (key == 'downloaded') downloaded = v;
+            if (key == 'incomplete') incomplete = v;
+          } else if (!skipValue()) {
+            okEntry = false;
+            break;
+          }
+        } else {
+          if (!skipValue()) {
+            okEntry = false;
+            break;
+          }
+        }
       }
+      if (!okEntry) break;
       if (i < data.length && data[i] == 0x65) i++;
       final hex = hashBytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
       out[hex] = (complete, downloaded, incomplete);
@@ -865,19 +1019,25 @@ class TorrentSearchService {
     return merged;
   }
 
-  Future<(List<DiscoverItem>, int)> searchArchivePage(
+  Future<(List<DiscoverItem>, int, int, String?)> searchArchivePage(
     String query,
     String category, {
     int start = 0,
+    bool safeSearch = true,
   }) async {
     final q = query.trim().replaceAll(RegExp(r'[^A-Za-z0-9\s\-_.]'), ' ').trim();
-    final tokens = q.split(RegExp(r'\s+')).where((t) => t.isNotEmpty).toList();
-    if (tokens.isEmpty) return (<DiscoverItem>[], 0);
+    final tokens = q
+        .split(RegExp(r'\s+'))
+        .map(_escapeLuceneToken)
+        .where((t) => t.isNotEmpty)
+        .toList();
+    if (tokens.isEmpty) return (<DiscoverItem>[], 0, 0, null);
     final tClause = tokens.map((t) => 'title:$t').join(' AND ');
     final sClause = tokens.map((t) => 'subject:$t').join(' AND ');
     final clause = switch (category) {
       'LLMs & AI' => 'AND (mediatype:data OR collection:opensource_software OR mediatype:software)',
       'Datasets' => 'AND (mediatype:data OR collection:opensource)',
+      'Courses' => 'AND (mediatype:movies OR mediatype:audio OR collection:opensource)',
       'Books' => 'AND (mediatype:texts OR collection:gutenberg OR collection:opensource)',
       'Open Movies' => 'AND (collection:opensource_movies OR mediatype:movies)',
       'Audio' => 'AND (collection:opensource_audio OR mediatype:audio)',
@@ -889,7 +1049,7 @@ class TorrentSearchService {
         : '(($tClause) OR ($sClause)) $clause AND -mediatype:(web collection) AND format:"Archive BitTorrent"';
     final uri = Uri.https('archive.org', '/advancedsearch.php', {
       'q': fullQ,
-      'fl[]': ['identifier', 'title', 'description', 'downloads', 'item_size', 'mediatype', 'creator', 'year'],
+      'fl[]': ['identifier', 'title', 'description', 'subject', 'collection', 'downloads', 'item_size', 'mediatype', 'creator', 'year'],
       'rows': '$_archivePageSize',
       'start': '$start',
       'sort[]': 'downloads desc',
@@ -900,7 +1060,9 @@ class TorrentSearchService {
       final req = await client.getUrl(uri);
       req.headers.set(HttpHeaders.userAgentHeader, 'RawTorrent/0.2');
       final res = await req.close().timeout(const Duration(seconds: 16));
-      if (res.statusCode != 200) return (<DiscoverItem>[], 0);
+      if (res.statusCode != 200) {
+        return (<DiscoverItem>[], 0, 0, 'Internet Archive returned HTTP ${res.statusCode}');
+      }
       final body = await res.transform(utf8.decoder).join();
       final decoded = jsonDecode(body) as Map<String, dynamic>;
       final resp = decoded['response'] as Map<String, dynamic>?;
@@ -910,16 +1072,26 @@ class TorrentSearchService {
 
       String firstStr(dynamic v) =>
           v is List ? (v.firstOrNull?.toString() ?? '') : (v?.toString() ?? '');
+      String joinStr(dynamic v) =>
+          v is List ? v.map((e) => e.toString()).join(' ') : (v?.toString() ?? '');
 
       final out = <DiscoverItem>[];
+      var filteredAdult = 0;
       for (final d in docs) {
         if (d is! Map<String, dynamic>) continue;
         final id = (d['identifier'] as String?)?.trim() ?? '';
         if (id.isEmpty) continue;
         final title = firstStr(d['title']).isNotEmpty ? firstStr(d['title']) : id;
-        final rawDesc = _cleanText(firstStr(d['description']));
-        final fullDesc = rawDesc.isNotEmpty
-            ? rawDesc
+        final rawDescJoined = firstStr(d['description']);
+        final subjects = joinStr(d['subject']);
+        final collections = joinStr(d['collection']);
+        if (safeSearch && _isExplicitContent(title, rawDescJoined, subjects, collections)) {
+          filteredAdult++;
+          continue;
+        }
+        final cleanDesc = _cleanDescriptionText(rawDescJoined);
+        final fullDesc = cleanDesc.isNotEmpty
+            ? cleanDesc
             : 'Archive.org public-license item with built-in HTTP web-seeds.';
         final sizeBytes = d['item_size'] is num ? (d['item_size'] as num).toInt() : 0;
         final dlCount = d['downloads'] is num ? (d['downloads'] as num).toInt() : 0;
@@ -971,15 +1143,15 @@ class TorrentSearchService {
           warnings: warnings,
         ));
       }
-      return (out, total);
-    } catch (_) {
-      return (<DiscoverItem>[], 0);
+      return (out, total, filteredAdult, null);
+    } catch (e) {
+      return (<DiscoverItem>[], 0, 0, 'Archive search unavailable: $e');
     } finally {
       client.close(force: true);
     }
   }
 
-  Future<SearchBatch> search(String query, String category) async {
+  Future<SearchBatch> search(String query, String category, {bool safeSearch = true}) async {
     final q = query.trim();
     if (q.isEmpty) {
       return const SearchBatch(
@@ -995,20 +1167,23 @@ class TorrentSearchService {
 
     final results = await Future.wait([
       _loadAcademicIndex(),
-      searchArchivePage(q, category, start: 0),
+      searchArchivePage(q, category, start: 0, safeSearch: safeSearch),
     ]);
     final acadAll = results[0] as List<_AcademicEntry>;
-    final (archiveItems, archiveTotal) = results[1] as (List<DiscoverItem>, int);
+    final (archiveItems, archiveTotal, filteredAdult, archiveError) =
+        results[1] as (List<DiscoverItem>, int, int, String?);
 
     final acadHits = acadAll.where((e) {
       final catOk = switch (category) {
         'All' => true,
         'LLMs & AI' => e.displayCategory == 'LLMs & AI',
         'Datasets' => e.displayCategory == 'Datasets' || e.displayCategory == 'LLMs & AI',
+        'Courses' => e.displayCategory == 'Courses' || e.category.toLowerCase() == 'course',
         'Books' => e.displayCategory == 'Books' || e.category.toLowerCase() == 'paper',
         _ => false,
       };
       if (!catOk) return false;
+      if (safeSearch && _isExplicitContent(e.title, e.description, '', '')) return false;
       return tokens.every(
         (t) => e.titleLc.contains(t) || e.descLc.contains(t) || e.infoHash.contains(t),
       );
@@ -1082,8 +1257,10 @@ class TorrentSearchService {
       items: sortDiscoverItems(out, SortMode.bestMatch),
       academicMatches: acadHits.length,
       archiveTotal: archiveTotal,
-      archiveLoaded: archiveItems.length,
+      archiveLoaded: archiveItems.length + filteredAdult,
       detectedIntent: detectedIntent,
+      filteredAdult: filteredAdult,
+      archiveError: archiveError,
     );
   }
 }
@@ -1114,6 +1291,8 @@ class _DiscoverPageState extends State<DiscoverPage> {
   bool _searching = false;
   bool _loadingMore = false;
   bool _hideDead = false;
+  bool _safeSearch = true;
+  int _searchSeq = 0;
   SortMode _sortMode = SortMode.bestMatch;
   String? _searchError;
   String? _expandedId;
@@ -1122,6 +1301,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
   int _academicMatches = 0;
   int _archiveTotal = 0;
   int _archiveLoaded = 0;
+  int _filteredAdult = 0;
   QueryIntent _detectedIntent = QueryIntent.general;
   DiscoverItem? _confirmItem;
   final Set<String> _downloadingIds = {};
@@ -1130,6 +1310,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
     'All',
     'LLMs & AI',
     'Datasets',
+    'Courses',
     'Books',
     'Open Movies',
     'Audio',
@@ -1154,14 +1335,18 @@ class _DiscoverPageState extends State<DiscoverPage> {
 
   Future<void> _search(String rawQuery) async {
     final q = rawQuery.trim();
+    final seq = ++_searchSeq;
     if (q.isEmpty) {
       setState(() {
         _results = const [];
         _academicMatches = 0;
         _archiveTotal = 0;
         _archiveLoaded = 0;
+        _filteredAdult = 0;
         _expandedId = null;
         _searchError = null;
+        _searching = false;
+        _loadingMore = false;
       });
       return;
     }
@@ -1173,21 +1358,26 @@ class _DiscoverPageState extends State<DiscoverPage> {
     });
 
     try {
-      final batch = await _service.search(q, _activeCategory);
-      if (!mounted) return;
+      final batch = await _service.search(q, _activeCategory, safeSearch: _safeSearch);
+      if (!mounted || seq != _searchSeq) return;
       setState(() {
         _results = batch.items;
         _academicMatches = batch.academicMatches;
         _archiveTotal = batch.archiveTotal;
         _archiveLoaded = batch.archiveLoaded;
+        _filteredAdult = batch.filteredAdult;
         _detectedIntent = batch.detectedIntent;
         _searching = false;
         if (batch.items.isEmpty) {
-          _searchError = 'No open-data or public-domain torrents found for "$q".';
+          _searchError = batch.archiveError != null
+              ? 'No local matches; ${batch.archiveError}'
+              : 'No open-data or public-domain torrents found for "$q".';
+        } else if (batch.archiveError != null) {
+          _searchError = 'Showing Academic results (${batch.archiveError})';
         }
       });
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || seq != _searchSeq) return;
       setState(() {
         _searching = false;
         _searchError = 'Search failed: $e';
@@ -1199,27 +1389,36 @@ class _DiscoverPageState extends State<DiscoverPage> {
     if (_loadingMore || _archiveLoaded >= _archiveTotal) return;
     final q = _queryCtrl.text.trim();
     if (q.isEmpty) return;
+    final seq = _searchSeq;
     setState(() => _loadingMore = true);
     try {
-      final (more, total) = await _service.searchArchivePage(
+      final (more, total, filtered, err) = await _service.searchArchivePage(
         q,
         _activeCategory,
         start: _archiveLoaded,
+        safeSearch: _safeSearch,
       );
-      if (!mounted) return;
+      if (!mounted || seq != _searchSeq) return;
       final existing = _results.map((e) => e.id).toSet();
       final next = List<DiscoverItem>.from(_results);
       for (final m in more) {
         if (existing.add(m.id)) next.add(m);
       }
+      final consumed = more.length + filtered;
       setState(() {
         _results = next;
-        _archiveLoaded += more.length;
-        _archiveTotal = math.max(total, _archiveLoaded);
+        if (consumed == 0) {
+          _archiveTotal = _archiveLoaded;
+        } else {
+          _archiveLoaded += consumed;
+          _archiveTotal = math.max(total, _archiveLoaded);
+          _filteredAdult += filtered;
+        }
+        if (err != null) _searchError = err;
         _loadingMore = false;
       });
     } catch (_) {
-      if (mounted) setState(() => _loadingMore = false);
+      if (mounted && seq == _searchSeq) setState(() => _loadingMore = false);
     }
   }
 
@@ -1308,6 +1507,8 @@ class _DiscoverPageState extends State<DiscoverPage> {
         url,
         width: 50,
         height: 60,
+        cacheWidth: 120,
+        cacheHeight: 144,
         fit: BoxFit.cover,
         errorBuilder: (_, _, _) => fallback,
         loadingBuilder: (_, child, progress) => progress == null ? child : fallback,
@@ -1329,11 +1530,13 @@ class _DiscoverPageState extends State<DiscoverPage> {
     final items = sortDiscoverItems(filtered, _sortMode);
     final canLoadMore = !showingCurated && _archiveLoaded < _archiveTotal && _archiveTotal > 0;
 
-    return SafeArea(
-      bottom: false,
-      child: ListView(
-        padding: const EdgeInsets.only(bottom: 160),
-        children: [
+    return Stack(
+      children: [
+        SafeArea(
+          bottom: false,
+          child: ListView(
+            padding: const EdgeInsets.only(bottom: 160),
+            children: [
           AppleLargeHeader(
             title: 'Discover',
             isDark: widget.isDark,
@@ -1532,6 +1735,33 @@ class _DiscoverPageState extends State<DiscoverPage> {
                     ),
                   ),
                 ),
+                const SizedBox(width: 6),
+                GestureDetector(
+                  onTap: () {
+                    HapticFeedback.selectionClick();
+                    setState(() => _safeSearch = !_safeSearch);
+                    if (_queryCtrl.text.trim().isNotEmpty) _search(_queryCtrl.text);
+                  },
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: _safeSearch ? p.green.withValues(alpha: 0.16) : p.fill,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(
+                        color: _safeSearch ? p.green : p.hairline,
+                      ),
+                    ),
+                    child: Text(
+                      _safeSearch ? 'Safe: On' : 'Safe: Off',
+                      style: musicStyle(
+                        color: _safeSearch ? p.green : p.textSecondary,
+                        size: 11.5,
+                        weight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ),
               ],
             ),
           ),
@@ -1541,64 +1771,10 @@ class _DiscoverPageState extends State<DiscoverPage> {
             child: Text(
               showingCurated
                   ? 'Featured Open-Source, LLMs & ISOs'
-                  : '$_academicMatches Academic + $_archiveTotal Archive · ${_detectedIntent.label}',
+                  : '$_academicMatches Academic + $_archiveTotal Archive · ${_detectedIntent.label}${_filteredAdult > 0 ? ' · $_filteredAdult filtered' : ''}',
               style: musicStyle(color: p.text, size: 17.5, weight: FontWeight.w800, tracking: -0.3),
             ),
           ),
-          if (_confirmItem != null)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
-              child: Container(
-                padding: const EdgeInsets.all(14),
-                decoration: BoxDecoration(
-                  color: const Color(0x1AFF9F0A),
-                  borderRadius: BorderRadius.circular(14),
-                  border: Border.all(color: const Color(0xFFFF9F0A)),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'Pre-download check flagged "${_confirmItem!.title}"',
-                      style: musicStyle(color: const Color(0xFFFF9F0A), size: 12.5, weight: FontWeight.w800),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      _confirmItem!.warnings.join(' · '),
-                      style: musicStyle(color: p.textSecondary, size: 12),
-                    ),
-                    const SizedBox(height: 10),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: AppleButton(
-                            label: 'Cancel',
-                            color: p.fill,
-                            textColor: p.text,
-                            expand: true,
-                            onTap: () => setState(() => _confirmItem = null),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: AppleButton(
-                            label: 'Download Anyway',
-                            color: const Color(0xFFFF9F0A),
-                            textColor: const Color(0xFF000000),
-                            expand: true,
-                            onTap: () {
-                              final it = _confirmItem!;
-                              setState(() => _confirmItem = null);
-                              _downloadDirect(it);
-                            },
-                          ),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-            ),
           if (_searchError != null)
             Padding(
               padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
@@ -1646,8 +1822,76 @@ class _DiscoverPageState extends State<DiscoverPage> {
                 ),
               ),
           ],
-        ],
-      ),
+            ],
+          ),
+        ),
+        if (_confirmItem != null)
+          Positioned.fill(
+            child: AppleModalSheet(
+              onDismiss: () => setState(() => _confirmItem = null),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          'Pre-Download Check Warning',
+                          style: musicStyle(color: const Color(0xFFFF9F0A), size: 19, weight: FontWeight.w800),
+                        ),
+                      ),
+                      GestureDetector(
+                        onTap: () => setState(() => _confirmItem = null),
+                        child: Padding(
+                          padding: const EdgeInsets.all(6),
+                          child: AMGlyph(AMIcon.close, size: 17, color: p.textSecondary),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    _confirmItem!.title,
+                    style: musicStyle(color: p.text, size: 14.5, weight: FontWeight.w700),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    _confirmItem!.warnings.join(' · '),
+                    style: musicStyle(color: p.textSecondary, size: 13.5, height: 1.35),
+                  ),
+                  const SizedBox(height: 16),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: AppleButton(
+                          label: 'Cancel',
+                          color: p.fill,
+                          textColor: p.text,
+                          expand: true,
+                          onTap: () => setState(() => _confirmItem = null),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: AppleButton(
+                          label: 'Download Anyway',
+                          color: const Color(0xFFFF9F0A),
+                          textColor: const Color(0xFF000000),
+                          expand: true,
+                          onTap: () {
+                            final it = _confirmItem!;
+                            setState(() => _confirmItem = null);
+                            _downloadDirect(it);
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+      ],
     );
   }
 

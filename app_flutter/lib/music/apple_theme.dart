@@ -189,6 +189,55 @@ String fmtSessionTiming(int elapsedSecs, int? etaSecs, {required bool finished, 
   return '$e · $rem';
 }
 
+String fmtEtaWithStall(
+  int? etaSecs, {
+  required bool finished,
+  required bool paused,
+  required String stallStatus,
+  required int stallSecs,
+}) {
+  if (finished) return 'Done';
+  if (paused) return 'Paused';
+  return switch (stallStatus) {
+    'no_seeders' => 'No seeders',
+    'no_peers' => 'No peers yet',
+    'stalled' => 'Stalled (${fmtElapsed(stallSecs)})',
+    'error' => 'Error',
+    _ => fmtEta(etaSecs, finished: false, paused: false),
+  };
+}
+
+(String message, bool isCritical)? stallWarningInfo({
+  required String stallStatus,
+  required int stallSecs,
+  required int liveSeeders,
+  String? errorMessage,
+}) {
+  return switch (stallStatus) {
+    'no_seeders' => (
+        'No seeders online for ${fmtElapsed(stallSecs)} — this torrent looks dead.',
+        true,
+      ),
+    'no_peers' => (
+        'No peers found after ${fmtElapsed(stallSecs)} — wait briefly or remove it.',
+        false,
+      ),
+    'stalled' => (
+        'No data received for ${fmtElapsed(stallSecs)} — swarm is stalled.',
+        true,
+      ),
+    'low_seeders' => (
+        'Low seeders ($liveSeeders online) — download may be slow.',
+        false,
+      ),
+    'error' => (
+        (errorMessage != null && errorMessage.isNotEmpty) ? errorMessage : 'Download hit an error.',
+        true,
+      ),
+    _ => null,
+  };
+}
+
 String fmtRemainingMinus(int total, int done) {
   final rem = (total - done).clamp(0, total);
   return '-${fmtSize(rem)}';

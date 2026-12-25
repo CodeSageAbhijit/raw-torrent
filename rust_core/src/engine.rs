@@ -23,7 +23,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum TorrentSource {
@@ -70,6 +70,25 @@ pub struct SessionSummary {
     pub avg_piece_ms: Option<u64>,
     pub elapsed_secs: u64,
     pub eta_secs: Option<u64>,
+    #[serde(default)]
+    pub last_progress_secs: u64,
+    #[serde(default)]
+    pub stall_secs: u64,
+    #[serde(default)]
+    pub stall_status: String,
+    #[serde(default)]
+    pub error_message: Option<String>,
+}
+
+/// Monotonic per-torrent progress & active duration tracker (immune to NTP jumps).
+#[derive(Debug, Clone)]
+struct TorrentTimerState {
+    last_tick: Instant,
+    active_ms: u64,
+    last_bytes: u64,
+    last_progress_at: Instant,
+    was_paused: bool,
+    frozen: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,8 +168,8 @@ pub struct RawTorrentEngine {
     source_uris: Mutex<HashMap<usize, String>>,
     events: Mutex<(u64, VecDeque<EngineEvent>)>,
     last_steals: Mutex<HashMap<usize, u32>>,
-    /// Tracks active transfer duration `(last_tick_ms, active_ms, is_frozen)` per torrent ID.
-    run_timers: Mutex<HashMap<usize, (i64, u64, bool)>>,
+    /// Tracks active transfer duration & stall state monotonically per torrent ID.
+    run_timers: Mutex<HashMap<usize, TorrentTimerState>>,
 }
 
 impl RawTorrentEngine {
@@ -428,13 +447,19 @@ impl RawTorrentEngine {
             ..Default::default()
         };
 
-        let handle = self
-            .session
-            .add_torrent(add, Some(options))
-            .await
-            .context("failed to add torrent")?
-            .into_handle()
-            .ok_or_else(|| anyhow!("torrent was added in list-only mode"))?;
+        let handle = tokio::time::timeout(
+            Duration::from_secs(75),
+            self.session.add_torrent(add, Some(options)),
+        )
+        .await
+        .map_err(|_| {
+            anyhow!(
+                "Timed out resolving torrent metadata after 75s (0 responding peers / dead magnet)."
+            )
+        })?
+        .context("failed to add torrent")?
+        .into_handle()
+        .ok_or_else(|| anyhow!("torrent was added in list-only mode"))?;
 
         let export_state = self.storage.initial_export_state();
         self.export_states
@@ -587,8 +612,24 @@ impl RawTorrentEngine {
             return Err(anyhow!("Select at least 1 file to download."));
         }
         self.session.update_only_files(&handle, &set).await?;
-        if matches!(handle.stats().state, librqbit::TorrentStatsState::Paused) {
-            let _ = self.session.unpause(&handle).await;
+        let state_now = handle.stats().state;
+        if matches!(state_now, librqbit::TorrentStatsState::Paused) {
+            self.session
+                .unpause(&handle)
+                .await
+                .context("failed to resume torrent after updating selected files")?;
+        } else if handle.stats().finished {
+            let _ = self.session.pause(&handle).await;
+            self.session
+                .unpause(&handle)
+                .await
+                .context("failed to reopen torrent after updating selected files")?;
+        }
+        if let Ok(mut timers) = self.run_timers.lock() {
+            if let Some(t) = timers.get_mut(&torrent_id) {
+                t.frozen = false;
+                t.last_progress_at = Instant::now();
+            }
         }
         let count = set.len();
         self.push_event(
@@ -601,39 +642,36 @@ impl RawTorrentEngine {
     }
 
     pub async fn remove(&self, torrent_id: usize, delete_files: bool) -> Result<()> {
-        // Capture name, info_hash, and exact file paths BEFORE deleting from librqbit.
-        let (info_hash_opt, name_opt, extra_paths) = self
+        let (info_hash_opt, extra_paths): (Option<String>, Vec<std::path::PathBuf>) = self
             .get_handle(torrent_id)
             .ok()
             .map(|h| {
                 let ih = format!("{:?}", h.info_hash());
-                let nm = h.name().map(|s| s.to_string());
-                let paths = h
+                let out_dir = h.output_folder().to_path_buf();
+                let mut paths = h
                     .with_metadata(|m| {
                         m.file_infos
                             .iter()
                             .filter(|fi| !fi.attrs.padding)
-                            .map(|fi| self.config.download_dir.join(&fi.relative_filename))
+                            .filter(|fi| !fi.relative_filename.components().any(|c| matches!(c, std::path::Component::ParentDir)))
+                            .map(|fi| out_dir.join(&fi.relative_filename))
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
-                (Some(ih), nm, paths)
+                if out_dir != self.config.download_dir && out_dir.starts_with(&self.config.download_dir) {
+                    paths.push(out_dir);
+                }
+                (Some(ih), paths)
             })
-            .unwrap_or((None, None, Vec::new()));
+            .unwrap_or((None, Vec::new()));
 
         self.session
             .delete(librqbit::api::TorrentIdOrHash::Id(torrent_id), delete_files)
             .await?;
 
-        // Strictly verify all source files & parent folders are deleted from disk!
         if delete_files {
             for p in &extra_paths {
                 cleanup_disk_path(p, &self.config.download_dir);
-            }
-            if let Some(ref nm) = name_opt {
-                if !nm.is_empty() && !nm.contains('/') && !nm.contains('\\') && nm != "." && nm != ".." {
-                    cleanup_disk_path(&self.config.download_dir.join(nm), &self.config.download_dir);
-                }
             }
         }
 
@@ -887,14 +925,15 @@ impl RawTorrentEngine {
     /// Capture a compact telemetry snapshot safe to push across FFI at 2-4 Hz.
     pub fn snapshot(&self) -> EngineSnapshot {
         let exports = self.export_states.lock().expect("export_states mutex").clone();
-        let (sessions, total_dl, total_ul) = self.session.with_torrents(|iter| {
+        let (sessions, fetched_map, total_dl, total_ul) = self.session.with_torrents(|iter| {
             let mut sessions = Vec::new();
+            let mut fetched_map: HashMap<usize, u64> = HashMap::new();
             let mut total_dl = 0.0;
             let mut total_ul = 0.0;
 
             for (id, handle) in iter {
                 let stats = handle.stats();
-                let (dl_mbps, ul_mbps, peers, avg_piece_ms) = stats
+                let (dl_mbps, ul_mbps, peers, avg_piece_ms, fetched_bytes) = stats
                     .live
                     .as_ref()
                     .map(|l| {
@@ -914,11 +953,31 @@ impl RawTorrentEngine {
                             .snapshot
                             .average_piece_download_time()
                             .map(|d| d.as_millis() as u64);
-                        (l.download_speed.mbps, l.upload_speed.mbps, counts, avg_ms)
+                        (
+                            l.download_speed.mbps,
+                            l.upload_speed.mbps,
+                            counts,
+                            avg_ms,
+                            l.snapshot.fetched_bytes,
+                        )
                     })
-                    .unwrap_or_else(|| (0.0, 0.0, PeerCounts::default(), None));
+                    .unwrap_or_else(|| (0.0, 0.0, PeerCounts::default(), None, 0));
+                fetched_map.insert(id, fetched_bytes);
                 total_dl += dl_mbps;
                 total_ul += ul_mbps;
+
+                let is_paused = matches!(
+                    stats.state,
+                    librqbit::TorrentStatsState::Paused
+                        | librqbit::TorrentStatsState::Initializing { paused: true }
+                );
+                let is_error = matches!(stats.state, librqbit::TorrentStatsState::Error);
+                let is_initializing = matches!(
+                    stats.state,
+                    librqbit::TorrentStatsState::Initializing { paused: false }
+                );
+                // Never treat 0-byte / unresolved metadata as complete!
+                let truly_finished = stats.finished && stats.total_bytes > 0;
 
                 let progress_pct = if stats.total_bytes > 0 {
                     (stats.progress_bytes as f64 / stats.total_bytes as f64) * 100.0
@@ -926,9 +985,21 @@ impl RawTorrentEngine {
                     0.0
                 };
 
-                let state_label = format!("{:?}", stats.state);
-                let eta_secs = if !stats.finished
-                    && !state_label.to_ascii_lowercase().contains("paused")
+                let state_label = if is_paused {
+                    "Paused".to_string()
+                } else if is_error {
+                    "Error".to_string()
+                } else if is_initializing {
+                    "Initializing".to_string()
+                } else if truly_finished {
+                    "Finished".to_string()
+                } else {
+                    "Live".to_string()
+                };
+                let error_message = if is_error { stats.error.clone() } else { None };
+                let eta_secs = if !truly_finished
+                    && !is_paused
+                    && !is_error
                     && dl_mbps > 0.05
                     && stats.total_bytes > stats.progress_bytes
                 {
@@ -948,43 +1019,87 @@ impl RawTorrentEngine {
                     download_mbps: dl_mbps,
                     upload_mbps: ul_mbps,
                     progress_pct,
-                    finished: stats.finished,
+                    finished: truly_finished,
                     export_state: exports.get(&id).copied().unwrap_or(ExportState::NotNeeded),
                     state_label,
                     peers,
                     avg_piece_ms,
                     elapsed_secs: 0,
                     eta_secs,
+                    last_progress_secs: 0,
+                    stall_secs: 0,
+                    stall_status: "starting".to_string(),
+                    error_message,
                 });
             }
 
-            (sessions, total_dl, total_ul)
+            (sessions, fetched_map, total_dl, total_ul)
         });
 
         let ts = now_ms();
-        // Update per-torrent elapsed timers cleanly (counts active downloading time, freezes at 100%).
+        let now = Instant::now();
         let mut sessions = sessions;
         if let Ok(mut timers) = self.run_timers.lock() {
             for s in &mut sessions {
-                let paused = s.state_label.to_ascii_lowercase().contains("paused");
-                let entry = timers.entry(s.id).or_insert((ts, 0, s.finished));
-                if !entry.2 && !paused && !s.finished {
-                    let delta = (ts - entry.0).clamp(0, 10_000) as u64;
-                    entry.1 = entry.1.saturating_add(delta);
+                if self.session.get(librqbit::api::TorrentIdOrHash::Id(s.id)).is_none() {
+                    continue;
                 }
-                entry.0 = ts;
-                if s.finished {
-                    entry.2 = true;
+                let is_paused = s.state_label == "Paused";
+                let is_error = s.state_label == "Error";
+                let combined_bytes = s
+                    .downloaded_bytes
+                    .saturating_add(fetched_map.get(&s.id).copied().unwrap_or(0));
+                let entry = timers.entry(s.id).or_insert(TorrentTimerState {
+                    last_tick: now,
+                    active_ms: 0,
+                    last_bytes: combined_bytes,
+                    last_progress_at: now,
+                    was_paused: is_paused,
+                    frozen: s.finished,
+                });
+                if entry.was_paused && !is_paused {
+                    entry.last_progress_at = now;
                 }
-                s.elapsed_secs = entry.1 / 1_000;
+                if combined_bytes > entry.last_bytes || s.download_mbps >= 0.01 {
+                    entry.last_bytes = entry.last_bytes.max(combined_bytes);
+                    entry.last_progress_at = now;
+                }
+                if !entry.frozen && !is_paused && !is_error && !s.finished {
+                    let delta = now
+                        .saturating_duration_since(entry.last_tick)
+                        .as_millis()
+                        .min(10_000) as u64;
+                    entry.active_ms = entry.active_ms.saturating_add(delta);
+                }
+                entry.last_tick = now;
+                entry.was_paused = is_paused;
+                if s.finished || is_error {
+                    entry.frozen = true;
+                }
+                let active_secs = entry.active_ms / 1_000;
+                let idle_secs = now.saturating_duration_since(entry.last_progress_at).as_secs();
+                s.elapsed_secs = active_secs;
+                s.last_progress_secs = if is_paused || s.finished { 0 } else { idle_secs };
+                let (status, stall_secs) = classify_stall_status(
+                    &s.state_label,
+                    s.finished,
+                    s.total_bytes,
+                    active_secs,
+                    idle_secs,
+                    s.download_mbps,
+                    s.peers.live,
+                    s.peers.live_seeders,
+                );
+                s.stall_status = status.to_string();
+                s.stall_secs = stall_secs;
             }
         }
-        // Record compact steal deltas so Protocol Logs show endgame/zombie recovery without spam.
         for s in &sessions {
-            let delta = {
-                let mut map = self.last_steals.lock().expect("last_steals mutex");
+            let delta = if let Ok(mut map) = self.last_steals.lock() {
                 let prev = map.insert(s.id, s.peers.steals).unwrap_or(0);
                 s.peers.steals.saturating_sub(prev)
+            } else {
+                0
             };
             if delta >= 5 {
                 self.push_event(
@@ -997,8 +1112,12 @@ impl RawTorrentEngine {
                 );
             }
         }
-        // Sync changed or stale (>3s) session records to SQLite outside the session borrow.
-        self.sync_snapshots_to_db(&sessions, &exports, ts);
+        let alive: Vec<SessionSummary> = sessions
+            .iter()
+            .filter(|s| self.session.get(librqbit::api::TorrentIdOrHash::Id(s.id)).is_some())
+            .cloned()
+            .collect();
+        self.sync_snapshots_to_db(&alive, &exports, ts);
 
         EngineSnapshot {
             timestamp_ms: ts,
@@ -1137,16 +1256,57 @@ impl RawTorrentEngine {
     }
 }
 
-fn session_status_string(finished: bool, state_label: &str) -> String {
-    let lower = state_label.to_ascii_lowercase();
-    if lower.contains("paused") {
-        "paused".into()
-    } else if lower.contains("error") {
-        "error".into()
-    } else if finished {
-        "completed".into()
+fn classify_stall_status(
+    state_label: &str,
+    finished: bool,
+    total_bytes: u64,
+    active_secs: u64,
+    idle_secs: u64,
+    dl_mbps: f64,
+    live_peers: u32,
+    live_seeders: u32,
+) -> (&'static str, u64) {
+    if state_label == "Paused" {
+        return ("paused", 0);
+    }
+    if state_label == "Error" {
+        return ("error", 0);
+    }
+    if finished && total_bytes > 0 {
+        return ("complete", 0);
+    }
+    if total_bytes == 0 || active_secs < 12 {
+        return ("starting", 0);
+    }
+    if idle_secs < 10 || dl_mbps >= 0.01 {
+        return if live_seeders == 1 {
+            ("low_seeders", 0)
+        } else {
+            ("healthy", 0)
+        };
+    }
+    if live_peers == 0 && idle_secs >= 15 {
+        return ("no_peers", idle_secs);
+    }
+    if live_seeders == 0 && idle_secs >= 15 {
+        return ("no_seeders", idle_secs);
+    }
+    if idle_secs >= 20 {
+        return ("stalled", idle_secs);
+    }
+    if live_seeders <= 1 {
+        ("low_seeders", 0)
     } else {
-        "running".into()
+        ("starting", 0)
+    }
+}
+
+fn session_status_string(finished: bool, state_label: &str) -> String {
+    match state_label {
+        "Paused" => "paused".into(),
+        "Error" => "error".into(),
+        _ if finished => "completed".into(),
+        _ => "running".into(),
     }
 }
 
@@ -1209,5 +1369,42 @@ mod delete_tests {
         cleanup_disk_path(&root, &root);
         assert!(root.exists());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stall_classifier_handles_grace_low_and_dead_seeders() {
+        use super::classify_stall_status;
+        assert_eq!(
+            classify_stall_status("Initializing", false, 0, 3, 3, 0.0, 0, 0),
+            ("starting", 0)
+        );
+        assert_eq!(
+            classify_stall_status("Live", true, 0, 30, 30, 0.0, 0, 0),
+            ("starting", 0)
+        );
+        assert_eq!(
+            classify_stall_status("Live", false, 1000, 40, 20, 0.0, 0, 0),
+            ("no_peers", 20)
+        );
+        assert_eq!(
+            classify_stall_status("Live", false, 1000, 40, 18, 0.0, 3, 0),
+            ("no_seeders", 18)
+        );
+        assert_eq!(
+            classify_stall_status("Live", false, 1000, 40, 25, 0.0, 2, 1),
+            ("stalled", 25)
+        );
+        assert_eq!(
+            classify_stall_status("Live", false, 1000, 40, 2, 0.2, 1, 1),
+            ("low_seeders", 0)
+        );
+        assert_eq!(
+            classify_stall_status("Live", true, 1000, 40, 0, 0.0, 2, 2),
+            ("complete", 0)
+        );
+        assert_eq!(
+            classify_stall_status("Paused", false, 1000, 40, 30, 0.0, 0, 0),
+            ("paused", 0)
+        );
     }
 }

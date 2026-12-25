@@ -891,15 +891,30 @@ class AppleInputBar extends StatefulWidget {
 class _AppleInputBarState extends State<AppleInputBar> {
   final FocusNode _focus = FocusNode();
 
+  void _onChanged() {
+    if (mounted) setState(() {});
+  }
+
   @override
   void initState() {
     super.initState();
-    widget.controller.addListener(() => setState(() {}));
-    _focus.addListener(() => setState(() {}));
+    widget.controller.addListener(_onChanged);
+    _focus.addListener(_onChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant AppleInputBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_onChanged);
+      widget.controller.addListener(_onChanged);
+    }
   }
 
   @override
   void dispose() {
+    widget.controller.removeListener(_onChanged);
+    _focus.removeListener(_onChanged);
     _focus.dispose();
     super.dispose();
   }
@@ -1026,26 +1041,38 @@ class AppleModalSheet extends StatelessWidget {
         ),
         Align(
           alignment: Alignment.bottomCenter,
-          child: Container(
-            width: double.infinity,
-            margin: EdgeInsets.fromLTRB(10, 0, 10, bottomInset + 14),
-            padding: const EdgeInsets.fromLTRB(20, 10, 20, 22),
-            decoration: BoxDecoration(
-              color: p.cardElevated,
-              borderRadius: BorderRadius.circular(28),
-              boxShadow: [BoxShadow(color: p.shadow, blurRadius: 28, offset: const Offset(0, -4))],
-            ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Container(
-                  width: 38,
-                  height: 4.5,
-                  margin: const EdgeInsets.only(bottom: 16),
-                  decoration: BoxDecoration(color: p.hairline, borderRadius: BorderRadius.circular(999)),
+          child: SafeArea(
+            top: false,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                maxHeight: MediaQuery.of(context).size.height * 0.85,
+              ),
+              child: Container(
+                width: double.infinity,
+                margin: EdgeInsets.fromLTRB(10, 0, 10, bottomInset + 14),
+                padding: const EdgeInsets.fromLTRB(20, 10, 20, 22),
+                decoration: BoxDecoration(
+                  color: p.cardElevated,
+                  borderRadius: BorderRadius.circular(28),
+                  boxShadow: [BoxShadow(color: p.shadow, blurRadius: 28, offset: const Offset(0, -4))],
                 ),
-                child,
-              ],
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 38,
+                      height: 4.5,
+                      margin: const EdgeInsets.only(bottom: 16),
+                      decoration: BoxDecoration(color: p.hairline, borderRadius: BorderRadius.circular(999)),
+                    ),
+                    Flexible(
+                      child: SingleChildScrollView(
+                        child: child,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
             ),
           ),
         ),
@@ -1073,9 +1100,17 @@ class AppleTrackRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final p = MusicTheme.of(context);
     final active = !session.finished && !session.isPaused && session.downloadMbps > 0.05;
+    final warn = (session.finished || session.isPaused)
+        ? null
+        : stallWarningInfo(
+            stallStatus: session.stallStatus,
+            stallSecs: session.stallSecs,
+            liveSeeders: session.liveSeeders,
+            errorMessage: session.errorMessage,
+          );
     final subtitle = session.finished
         ? '${fmtSize(session.totalBytes)} · Done in ${fmtElapsed(session.elapsedSecs)} · ↑ ${fmtSize(session.uploadedBytes)}'
-        : '${session.downloadMbps.toStringAsFixed(1)} MB/s · ↑ ${session.uploadMbps.toStringAsFixed(2)} · ${session.progressPct.round()}% · ${fmtSessionTiming(session.elapsedSecs, session.etaSecs, finished: session.finished, paused: session.isPaused)}';
+        : '${session.downloadMbps.toStringAsFixed(1)} MB/s · ↑ ${session.uploadMbps.toStringAsFixed(2)} · ${session.progressPct.round()}% · ${fmtElapsed(session.elapsedSecs)} · ${fmtEtaWithStall(session.etaSecs, finished: false, paused: session.isPaused, stallStatus: session.stallStatus, stallSecs: session.stallSecs)}';
 
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
@@ -1108,6 +1143,20 @@ class AppleTrackRow extends StatelessWidget {
                         overflow: TextOverflow.ellipsis,
                         style: musicStyle(color: session.finished ? p.green : p.textSecondary, size: 13, tabular: true),
                       ),
+                      if (warn != null)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 2),
+                          child: Text(
+                            '⚠ ${warn.$1}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: musicStyle(
+                              color: warn.$2 ? p.accent : p.amber,
+                              size: 11.5,
+                              weight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
                     ],
                   ),
                 ),

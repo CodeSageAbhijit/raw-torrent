@@ -86,7 +86,7 @@ class MainActivity : FlutterActivity() {
                 val ok = NativeEngine.ensureInitialized(applicationContext, turboMode = AppPrefs.load(applicationContext).profile == 3)
                 val info = mapOf(
                     "ok" to ok,
-                    "version" to (if (ok) runCatching { NativeEngine.nativeVersion() }.getOrDefault("0.2.1") else "0.2.1"),
+                    "version" to (if (ok) runCatching { NativeEngine.nativeVersion() }.getOrDefault("0.2.2") else "0.2.2"),
                     "error" to (if (ok) "" else runCatching { NativeEngine.nativeLastError() }.getOrDefault("Engine failed to start")),
                     "ramGiB" to NativeEngine.detectedRamGiB(applicationContext),
                     "downloadPath" to NativeEngine.getDownloadPath(applicationContext),
@@ -122,6 +122,10 @@ class MainActivity : FlutterActivity() {
                             put("steals", s.peers.steals)
                             put("elapsedSecs", s.elapsedSecs)
                             put("etaSecs", s.etaSecs ?: -1L)
+                            put("lastProgressSecs", s.lastProgressSecs)
+                            put("stallSecs", s.stallSecs)
+                            put("stallStatus", s.stallStatus)
+                            put("errorMessage", s.errorMessage ?: "")
                         },
                     )
                 }
@@ -247,7 +251,6 @@ class MainActivity : FlutterActivity() {
                     val id = NativeEngine.nativeAddMagnet(uri)
                     val err = if (id < 0) NativeEngine.nativeLastError() else ""
                     if (id >= 0) TorrentForegroundService.start(applicationContext)
-                    SoundEffects.play(applicationContext, if (id >= 0) "add" else "error")
                     withContext(Dispatchers.Main) { result.success(mapOf("id" to id, "error" to err)) }
                 }
             }
@@ -262,7 +265,6 @@ class MainActivity : FlutterActivity() {
                     val id = NativeEngine.nativeAddTorrentBytes(bytes)
                     val err = if (id < 0) NativeEngine.nativeLastError() else ""
                     if (id >= 0) TorrentForegroundService.start(applicationContext)
-                    SoundEffects.play(applicationContext, if (id >= 0) "add" else "error")
                     withContext(Dispatchers.Main) { result.success(mapOf("id" to id, "error" to err)) }
                 }
             }
@@ -478,7 +480,7 @@ class MainActivity : FlutterActivity() {
         return token
     }
 
-    private fun performInAppApkUpdate(apkUrl: String, shaUrl: String): Map<String, Any> {
+    private suspend fun performInAppApkUpdate(apkUrl: String, shaUrl: String): Map<String, Any> {
         val updatesDir = File(cacheDir, "updates").apply { mkdirs() }
         val partFile = File(updatesDir, "rawtorrent-update.apk.part")
         val finalFile = File(updatesDir, "rawtorrent-update.apk")
@@ -498,65 +500,82 @@ class MainActivity : FlutterActivity() {
                 shaConn.disconnect()
             }
 
-            // 2. Stream APK into cacheDir/updates/ with hard size cap & inline SHA-256.
-            partFile.delete()
-            val apkConn = openValidatedConnection(apkUrl)
-            val md = MessageDigest.getInstance("SHA-256")
-            var total = 0L
-            val magic = ByteArray(4)
-            var magicRead = 0
-            try {
-                val cl = apkConn.contentLengthLong
-                if (cl > MAX_UPDATE_BYTES) {
-                    error("APK exceeds safety limit (120 MB).")
-                }
-                apkConn.inputStream.use { input ->
-                    FileOutputStream(partFile).use { output ->
+            // 2. Reuse already-verified finalFile on permission retry so we don't re-download 120 MB.
+            val cachedMatches = finalFile.exists() &&
+                finalFile.length() in MIN_UPDATE_BYTES..MAX_UPDATE_BYTES &&
+                runCatching {
+                    val mdCheck = MessageDigest.getInstance("SHA-256")
+                    finalFile.inputStream().use { ins ->
                         val buf = ByteArray(32 * 1024)
                         while (true) {
-                            val n = input.read(buf)
+                            val n = ins.read(buf)
                             if (n <= 0) break
-                            if (magicRead < 4) {
-                                val take = minOf(4 - magicRead, n)
-                                System.arraycopy(buf, 0, magic, magicRead, take)
-                                magicRead += take
-                            }
-                            total += n
-                            if (total > MAX_UPDATE_BYTES) {
-                                error("APK exceeded safety limit (120 MB).")
-                            }
-                            md.update(buf, 0, n)
-                            output.write(buf, 0, n)
+                            mdCheck.update(buf, 0, n)
                         }
                     }
+                    mdCheck.digest().joinToString("") { "%02x".format(it) } == expectedSha
+                }.getOrDefault(false)
+
+            if (!cachedMatches) {
+                partFile.delete()
+                val apkConn = openValidatedConnection(apkUrl)
+                val md = MessageDigest.getInstance("SHA-256")
+                var total = 0L
+                val magic = ByteArray(4)
+                var magicRead = 0
+                try {
+                    val cl = apkConn.contentLengthLong
+                    if (cl > MAX_UPDATE_BYTES) {
+                        error("APK exceeds safety limit (120 MB).")
+                    }
+                    apkConn.inputStream.use { input ->
+                        FileOutputStream(partFile).use { output ->
+                            val buf = ByteArray(32 * 1024)
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n <= 0) break
+                                if (magicRead < 4) {
+                                    val take = minOf(4 - magicRead, n)
+                                    System.arraycopy(buf, 0, magic, magicRead, take)
+                                    magicRead += take
+                                }
+                                total += n
+                                if (total > MAX_UPDATE_BYTES) {
+                                    error("APK exceeded safety limit (120 MB).")
+                                }
+                                md.update(buf, 0, n)
+                                output.write(buf, 0, n)
+                            }
+                        }
+                    }
+                } finally {
+                    apkConn.disconnect()
                 }
-            } finally {
-                apkConn.disconnect()
-            }
 
-            // 3. Verify size bounds, ZIP/APK magic bytes (PK\x03\x04), and SHA-256 digest.
-            if (total < MIN_UPDATE_BYTES) {
-                partFile.delete()
-                return mapOf("ok" to false, "error" to "Downloaded APK is incomplete (${total / 1024} KB).")
-            }
-            val isZip = magicRead == 4 &&
-                magic[0] == 0x50.toByte() && magic[1] == 0x4B.toByte() &&
-                magic[2] == 0x03.toByte() && magic[3] == 0x04.toByte()
-            if (!isZip) {
-                partFile.delete()
-                return mapOf("ok" to false, "error" to "Downloaded file is not a valid APK package.")
-            }
-            val actualSha = md.digest().joinToString("") { "%02x".format(it) }
-            if (actualSha != expectedSha) {
-                partFile.delete()
-                return mapOf("ok" to false, "error" to "Integrity check failed (SHA-256 mismatch). Update discarded.")
-            }
+                // 3. Verify size bounds, ZIP/APK magic bytes (PK\x03\x04), and SHA-256 digest.
+                if (total < MIN_UPDATE_BYTES) {
+                    partFile.delete()
+                    return mapOf("ok" to false, "error" to "Downloaded APK is incomplete (${total / 1024} KB).")
+                }
+                val isZip = magicRead == 4 &&
+                    magic[0] == 0x50.toByte() && magic[1] == 0x4B.toByte() &&
+                    magic[2] == 0x03.toByte() && magic[3] == 0x04.toByte()
+                if (!isZip) {
+                    partFile.delete()
+                    return mapOf("ok" to false, "error" to "Downloaded file is not a valid APK package.")
+                }
+                val actualSha = md.digest().joinToString("") { "%02x".format(it) }
+                if (actualSha != expectedSha) {
+                    partFile.delete()
+                    return mapOf("ok" to false, "error" to "Integrity check failed (SHA-256 mismatch). Update discarded.")
+                }
 
-            // 4. Atomically move verified APK into place.
-            finalFile.delete()
-            if (!partFile.renameTo(finalFile)) {
-                partFile.copyTo(finalFile, overwrite = true)
-                partFile.delete()
+                // 4. Atomically move verified APK into place.
+                finalFile.delete()
+                if (!partFile.renameTo(finalFile)) {
+                    partFile.copyTo(finalFile, overwrite = true)
+                    partFile.delete()
+                }
             }
 
             // 5. Handle Android 8+ "Install unknown apps" permission cleanly.
@@ -579,8 +598,14 @@ class MainActivity : FlutterActivity() {
                 setDataAndType(apkUri, "application/vnd.android.package-archive")
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            runOnUiThread { runCatching { startActivity(installIntent) } }
-            mapOf("ok" to true, "message" to "Verified APK ready — opening Android installer…")
+            val launchErr = kotlinx.coroutines.withContext(Dispatchers.Main) {
+                runCatching { startActivity(installIntent) }.exceptionOrNull()
+            }
+            if (launchErr != null) {
+                mapOf("ok" to false, "error" to "Could not open Android installer: ${launchErr.message ?: "unknown error"}")
+            } else {
+                mapOf("ok" to true, "message" to "Verified APK ready — opening Android installer…")
+            }
         } catch (t: Throwable) {
             runCatching { partFile.delete() }
             mapOf("ok" to false, "error" to (t.message ?: "Update failed safely."))
@@ -630,7 +655,6 @@ class MainActivity : FlutterActivity() {
                 val id = NativeEngine.nativeAddTorrentBytes(bytes)
                 val err = if (id < 0) NativeEngine.nativeLastError() else ""
                 if (id >= 0) TorrentForegroundService.start(applicationContext)
-                SoundEffects.play(applicationContext, if (id >= 0) "add" else "error")
                 withContext(Dispatchers.Main) {
                     res.success(mapOf("id" to id, "error" to err))
                 }

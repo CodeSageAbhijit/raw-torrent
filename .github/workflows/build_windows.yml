@@ -46,9 +46,9 @@ jobs:
       - name: Publish Windows build to public GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.2.1
-          name: RawTorrent v0.2.1
-          body: Native Rust v0.2.1 — non-blocking magnet adds, smart Discover (Academic Torrents + Archive.org + BEP-15/BEP-48 health + pre-download safety checker), redesigned multi-file selector UX, and empty-selection bug fix.
+          tag_name: v0.2.2
+          name: RawTorrent v0.2.2
+          body: Native Rust v0.2.2 — stall & low-seeder warnings with snooze/remove/delete, Android UDP tracker scrape fix, Safe Search + promo-spam filter + word-boundary matching in Discover, JNI deadlock-free Arc locking, non-blocking desktop actions, modal scroll/occlude/Escape polish, and UI Off Mode 2-step delete confirmation.
           make_latest: true
           files: |
             rawtorrent-desktop-windows-x64.exe
@@ -83,9 +83,9 @@ jobs:
       - name: Publish macOS DMG to public GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.2.1
-          name: RawTorrent v0.2.1
-          body: Native Rust v0.2.1 — non-blocking magnet adds, smart Discover (Academic Torrents + Archive.org + BEP-15/BEP-48 health + pre-download safety checker), redesigned multi-file selector UX, and empty-selection bug fix.
+          tag_name: v0.2.2
+          name: RawTorrent v0.2.2
+          body: Native Rust v0.2.2 — stall & low-seeder warnings with snooze/remove/delete, Android UDP tracker scrape fix, Safe Search + promo-spam filter + word-boundary matching in Discover, JNI deadlock-free Arc locking, non-blocking desktop actions, modal scroll/occlude/Escape polish, and UI Off Mode 2-step delete confirmation.
           make_latest: true
           files: |
             RawTorrent-macOS-arm64.dmg

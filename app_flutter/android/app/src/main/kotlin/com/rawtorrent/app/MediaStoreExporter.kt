@@ -20,6 +20,11 @@ object MediaStoreExporter {
     fun exportToDownloads(context: Context, name: String): Result<String> {
         val activeRoot = File(context.getExternalFilesDir("torrents") ?: context.filesDir, "active")
         val target = File(activeRoot, name)
+        val rootCanon = activeRoot.canonicalPath
+        val targetCanon = target.canonicalPath
+        if (targetCanon != rootCanon && !targetCanon.startsWith(rootCanon + File.separator)) {
+            return Result.failure(SecurityException("Refused unsafe export path."))
+        }
         if (!target.exists()) {
             return Result.failure(IllegalStateException("File not found: ${target.name}"))
         }
@@ -53,15 +58,20 @@ object MediaStoreExporter {
             val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                 ?: error("MediaStore insert failed for ${file.name}")
 
-            resolver.openOutputStream(uri)?.use { out ->
-                FileInputStream(file).use { input ->
-                    input.copyTo(out, bufferSize = 1024 * 1024) // 1 MiB sequential buffer!
-                }
-            } ?: error("Could not open output stream for ${file.name}")
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    FileInputStream(file).use { input ->
+                        input.copyTo(out, bufferSize = 1024 * 1024) // 1 MiB sequential buffer!
+                    }
+                } ?: error("Could not open output stream for ${file.name}")
 
-            values.clear()
-            values.put(MediaStore.Downloads.IS_PENDING, 0)
-            resolver.update(uri, values, null, null)
+                values.clear()
+                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+            } catch (t: Throwable) {
+                runCatching { resolver.delete(uri, null, null) }
+                throw t
+            }
         } else {
             @Suppress("DEPRECATION")
             val destDir = File(

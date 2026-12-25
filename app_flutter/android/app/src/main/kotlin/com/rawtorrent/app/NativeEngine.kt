@@ -35,6 +35,10 @@ data class SessionSummary(
     val avgPieceMs: Long?,
     val elapsedSecs: Long = 0,
     val etaSecs: Long? = null,
+    val lastProgressSecs: Long = 0,
+    val stallSecs: Long = 0,
+    val stallStatus: String = "starting",
+    val errorMessage: String? = null,
 )
 
 data class EngineSnapshot(
@@ -259,6 +263,10 @@ object NativeEngine {
                             avgPieceMs = if (o.isNull("avg_piece_ms")) null else o.optLong("avg_piece_ms"),
                             elapsedSecs = o.optLong("elapsed_secs", 0L),
                             etaSecs = if (o.isNull("eta_secs")) null else o.optLong("eta_secs"),
+                            lastProgressSecs = o.optLong("last_progress_secs", 0L),
+                            stallSecs = o.optLong("stall_secs", 0L),
+                            stallStatus = o.optString("stall_status", "starting"),
+                            errorMessage = if (o.isNull("error_message")) null else o.optString("error_message"),
                         )
                     )
                 }

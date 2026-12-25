@@ -15,6 +15,8 @@ class SettingsPage extends StatelessWidget {
   final VoidCallback onToggleTheme;
   final ValueChanged<AppSettings> onChange;
   final VoidCallback onEnterUiOff;
+  final VoidCallback? onCheckUpdate;
+  final bool checkingUpdate;
 
   const SettingsPage({
     super.key,
@@ -27,6 +29,8 @@ class SettingsPage extends StatelessWidget {
     required this.onToggleTheme,
     required this.onChange,
     required this.onEnterUiOff,
+    this.onCheckUpdate,
+    this.checkingUpdate = false,
   });
 
   @override
@@ -155,6 +159,17 @@ class SettingsPage extends StatelessWidget {
                       'Always running unrestricted max speed with zero hidden caps.\n$downloadPath',
                       style: musicStyle(color: p.textSecondary, size: 11.5, height: 1.35),
                     ),
+                    if (onCheckUpdate != null) ...[
+                      const SizedBox(height: 12),
+                      AppleButton(
+                        label: checkingUpdate ? 'Checking…' : 'Check for Updates',
+                        icon: AMIcon.download,
+                        color: p.fill,
+                        textColor: p.text,
+                        expand: true,
+                        onTap: checkingUpdate ? null : onCheckUpdate,
+                      ),
+                    ],
                     if (lastError != null && lastError!.isNotEmpty) ...[
                       const SizedBox(height: 6),
                       Text('Last issue: $lastError', style: musicStyle(color: p.accent, size: 11.5)),

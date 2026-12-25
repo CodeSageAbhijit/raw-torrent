@@ -81,6 +81,10 @@ class SessionModel {
   final int avgPieceMs;
   final int elapsedSecs;
   final int? etaSecs;
+  final int lastProgressSecs;
+  final int stallSecs;
+  final String stallStatus;
+  final String? errorMessage;
 
   const SessionModel({
     required this.id,
@@ -102,12 +106,17 @@ class SessionModel {
     required this.avgPieceMs,
     this.elapsedSecs = 0,
     this.etaSecs,
+    this.lastProgressSecs = 0,
+    this.stallSecs = 0,
+    this.stallStatus = 'starting',
+    this.errorMessage,
   });
 
   bool get isPaused => stateLabel.toLowerCase().contains('paused');
 
   static SessionModel fromJson(Map<String, dynamic> j) {
     final rawEta = (j['etaSecs'] as num?)?.toInt();
+    final err = (j['errorMessage'] as String?) ?? '';
     return SessionModel(
       id: (j['id'] as num?)?.toInt() ?? 0,
       name: (j['name'] as String?) ?? 'Download',
@@ -128,6 +137,10 @@ class SessionModel {
       avgPieceMs: (j['avgPieceMs'] as num?)?.toInt() ?? -1,
       elapsedSecs: (j['elapsedSecs'] as num?)?.toInt() ?? 0,
       etaSecs: (rawEta != null && rawEta >= 0) ? rawEta : null,
+      lastProgressSecs: (j['lastProgressSecs'] as num?)?.toInt() ?? 0,
+      stallSecs: (j['stallSecs'] as num?)?.toInt() ?? 0,
+      stallStatus: (j['stallStatus'] as String?) ?? 'starting',
+      errorMessage: err.isNotEmpty ? err : null,
     );
   }
 }

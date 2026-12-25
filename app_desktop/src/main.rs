@@ -32,13 +32,13 @@ use rawtorrent_core::{
     TorrentSource,
 };
 use sounds::SoundKind;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use theme::{
-    APP_FONT, MusicPalette, artwork_gradient, fmt_elapsed, fmt_eta, fmt_session_timing, fmt_size,
-    load_embedded_fonts,
+    APP_FONT, MusicPalette, artwork_gradient, fmt_elapsed, fmt_eta, fmt_eta_with_stall,
+    fmt_session_timing, fmt_size, load_embedded_fonts, stall_warning_info,
 };
 use tokio::runtime::Runtime;
 
@@ -117,20 +117,25 @@ struct DesktopApp {
     discover_category: &'static str,
     discover_sort: discover::SortMode,
     discover_hide_dead: bool,
+    discover_safe_search: bool,
     discover_expanded_id: Option<String>,
-    discover_results: Arc<Mutex<Option<Result<discover::SearchBatch, String>>>>,
-    discover_more_results: Arc<Mutex<Option<Result<(Vec<discover::DiscoverItem>, usize), String>>>>,
+    discover_results: Arc<Mutex<Option<(u64, Result<discover::SearchBatch, String>)>>>,
+    discover_more_results: Arc<Mutex<Option<(u64, Result<(Vec<discover::DiscoverItem>, usize, usize), String>)>>>,
+    discover_search_seq: u64,
     discover_loading_more: bool,
     discover_shown: Vec<discover::DiscoverItem>,
     discover_academic_matches: usize,
     discover_archive_total: usize,
     discover_archive_loaded: usize,
+    discover_filtered_adult: usize,
     discover_detected_intent: discover::QueryIntent,
     discover_confirm_item: Option<discover::DiscoverItem>,
     discover_searching: bool,
     discover_error: Option<String>,
     discover_downloading: Arc<Mutex<HashSet<String>>>,
-    discover_pending_toast: Arc<Mutex<Option<(String, bool)>>>,
+    discover_pending_toast: Arc<Mutex<VecDeque<(String, bool)>>>,
+    stall_snoozed_until: HashMap<usize, Instant>,
+    uoff_confirm_cancel: Option<usize>,
     pending_file_pick: Arc<Mutex<VecDeque<usize>>>,
     pending_add_results: Arc<Mutex<VecDeque<Result<usize, String>>>>,
     resolving_magnets: usize,
@@ -293,20 +298,25 @@ impl DesktopApp {
             discover_category: "All",
             discover_sort: discover::SortMode::BestMatch,
             discover_hide_dead: false,
+            discover_safe_search: true,
             discover_expanded_id: None,
             discover_results: Arc::new(Mutex::new(None)),
             discover_more_results: Arc::new(Mutex::new(None)),
+            discover_search_seq: 0,
             discover_loading_more: false,
             discover_shown: Vec::new(),
             discover_academic_matches: 0,
             discover_archive_total: 0,
             discover_archive_loaded: 0,
+            discover_filtered_adult: 0,
             discover_detected_intent: discover::QueryIntent::General,
             discover_confirm_item: None,
             discover_searching: false,
             discover_error: None,
             discover_downloading: Arc::new(Mutex::new(HashSet::new())),
-            discover_pending_toast: Arc::new(Mutex::new(None)),
+            discover_pending_toast: Arc::new(Mutex::new(VecDeque::new())),
+            stall_snoozed_until: HashMap::new(),
+            uoff_confirm_cancel: None,
             pending_file_pick: Arc::new(Mutex::new(VecDeque::new())),
             pending_add_results: Arc::new(Mutex::new(VecDeque::new())),
             resolving_magnets: 0,
@@ -407,11 +417,24 @@ impl DesktopApp {
             }
         }
 
+        // Drain background Discover, update, and async action states even when off Discover page!
+        self.sync_discover_state();
+
         let Some(eng) = self.current_engine() else {
             return;
         };
 
         let snap = eng.snapshot();
+        let active_ids: HashSet<usize> = snap.sessions.iter().map(|s| s.id).collect();
+        self.announced_done.retain(|id| active_ids.contains(id));
+        self.stall_snoozed_until
+            .retain(|id, until| active_ids.contains(id) && *until > Instant::now());
+        if self
+            .uoff_confirm_cancel
+            .is_some_and(|id| !active_ids.contains(&id))
+        {
+            self.uoff_confirm_cancel = None;
+        }
 
         for s in &snap.sessions {
             if s.finished && self.announced_done.insert(s.id) {
@@ -423,6 +446,7 @@ impl DesktopApp {
             }
         }
 
+        let prev_selected = self.selected_id;
         if self.selected_id.is_none()
             || !snap.sessions.iter().any(|s| Some(s.id) == self.selected_id)
         {
@@ -432,6 +456,16 @@ impl DesktopApp {
                 .find(|s| !s.finished)
                 .or_else(|| snap.sessions.first())
                 .map(|s| s.id);
+        }
+        if self.selected_id != prev_selected {
+            self.piece_map = None;
+            self.peers.clear();
+            self.files_list.clear();
+            self.files_draft.clear();
+            self.files_loaded_for = None;
+            self.events.clear();
+            self.last_event_seq = 0;
+            self.last_detail_poll = Instant::now() - Duration::from_secs(5);
         }
 
         if self.last_log_tick.elapsed() >= Duration::from_secs(1) {
@@ -570,7 +604,8 @@ impl DesktopApp {
         sounds::play(SoundKind::Logo, self.sound_enabled);
         self.toast = Some((
             format!(
-                "RawTorrent v0.1.0 · Max-Speed Rust + GPUI · Peak {:.1} MB/s",
+                "RawTorrent v{} · Max-Speed Rust + GPUI · Peak {:.1} MB/s",
+                env!("CARGO_PKG_VERSION"),
                 self.peak_mbps
             ),
             false,
@@ -713,15 +748,19 @@ impl DesktopApp {
         let Some(eng) = self.current_engine() else {
             return;
         };
-        let res = if paused {
-            self.rt.block_on(eng.unpause(id))
-        } else {
-            self.rt.block_on(eng.pause(id))
-        };
-        if let Err(err) = res {
-            self.show_toast(format!("Action failed: {err:#}"), true);
-        }
-        self.poll_engine();
+        let toast_slot = self.discover_pending_toast.clone();
+        self.rt.spawn(async move {
+            let res = if paused {
+                eng.unpause(id).await
+            } else {
+                eng.pause(id).await
+            };
+            if let Err(err) = res {
+                if let Ok(mut q) = toast_slot.lock() {
+                    q.push_back((format!("Action failed: {err:#}"), true));
+                }
+            }
+        });
     }
 
     fn cancel_torrent(&mut self, id: usize, delete_files: bool) {
@@ -729,22 +768,31 @@ impl DesktopApp {
         let Some(eng) = self.current_engine() else {
             return;
         };
-        if let Err(err) = self.rt.block_on(eng.remove(id, delete_files)) {
-            self.show_toast(format!("Cancel failed: {err:#}"), true);
-            return;
-        }
+        self.uoff_confirm_cancel = None;
+        self.stall_snoozed_until.remove(&id);
+        let toast_slot = self.discover_pending_toast.clone();
+        let ok_msg = if delete_files {
+            "Download deleted & files removed".to_string()
+        } else {
+            "Removed from queue (files kept)".to_string()
+        };
         if self.selected_id == Some(id) {
             self.selected_id = None;
+            self.piece_map = None;
+            self.peers.clear();
+            self.files_list.clear();
+            self.files_draft.clear();
+            self.files_loaded_for = None;
         }
-        self.show_toast(
-            if delete_files {
-                "Download cancelled & removed"
-            } else {
-                "Removed from queue (files kept)"
-            },
-            false,
-        );
-        self.poll_engine();
+        self.rt.spawn(async move {
+            let outcome = match eng.remove(id, delete_files).await {
+                Ok(()) => (ok_msg, false),
+                Err(err) => (format!("Remove failed: {err:#}"), true),
+            };
+            if let Ok(mut q) = toast_slot.lock() {
+                q.push_back(outcome);
+            }
+        });
     }
 
     fn open_downloads_folder(&self) {
@@ -851,10 +899,12 @@ impl DesktopApp {
     fn run_discover_search(&mut self, cx: &mut Context<Self>) {
         let q = self.discover_query.trim().to_string();
         if q.is_empty() {
+            self.discover_search_seq = self.discover_search_seq.wrapping_add(1);
             self.discover_shown.clear();
             self.discover_academic_matches = 0;
             self.discover_archive_total = 0;
             self.discover_archive_loaded = 0;
+            self.discover_filtered_adult = 0;
             self.discover_expanded_id = None;
             self.discover_error = None;
             self.discover_searching = false;
@@ -862,7 +912,10 @@ impl DesktopApp {
             cx.notify();
             return;
         }
+        self.discover_search_seq = self.discover_search_seq.wrapping_add(1);
+        let seq = self.discover_search_seq;
         let cat = self.discover_category.to_string();
+        let safe = self.discover_safe_search;
         let results_slot = self.discover_results.clone();
         self.discover_searching = true;
         self.discover_loading_more = false;
@@ -870,9 +923,9 @@ impl DesktopApp {
         self.discover_error = None;
         let rt = self.rt.clone();
         rt.spawn(async move {
-            let res = discover::search_all(&q, &cat).await;
+            let res = discover::search_all(&q, &cat, safe).await;
             if let Ok(mut g) = results_slot.lock() {
-                *g = Some(res);
+                *g = Some((seq, res));
             }
         });
         cx.notify();
@@ -886,15 +939,17 @@ impl DesktopApp {
         if q.is_empty() {
             return;
         }
+        let seq = self.discover_search_seq;
         let cat = self.discover_category.to_string();
+        let safe = self.discover_safe_search;
         let start = self.discover_archive_loaded;
         let slot = self.discover_more_results.clone();
         self.discover_loading_more = true;
         let rt = self.rt.clone();
         rt.spawn(async move {
-            let res = discover::load_more_archive(&q, &cat, start).await;
+            let res = discover::load_more_archive(&q, &cat, start, safe).await;
             if let Ok(mut g) = slot.lock() {
-                *g = Some(res);
+                *g = Some((seq, res));
             }
         });
         cx.notify();
@@ -902,51 +957,72 @@ impl DesktopApp {
 
     fn sync_discover_state(&mut self) {
         if let Ok(mut g) = self.discover_results.lock() {
-            if let Some(res) = g.take() {
-                self.discover_searching = false;
-                match res {
-                    Ok(batch) => {
-                        if batch.items.is_empty() {
-                            self.discover_error = Some(format!(
-                                "No open-data or public-domain torrents found for \"{}\".",
-                                self.discover_query.trim()
-                            ));
-                        } else {
-                            self.discover_error = None;
+            if let Some((seq, res)) = g.take() {
+                if seq == self.discover_search_seq {
+                    self.discover_searching = false;
+                    match res {
+                        Ok(batch) => {
+                            if batch.items.is_empty() {
+                                self.discover_error = Some(match batch.archive_error {
+                                    Some(err) => format!("No local matches; Archive search error: {err}"),
+                                    None => format!(
+                                        "No open-data or public-domain torrents found for \"{}\".",
+                                        self.discover_query.trim()
+                                    ),
+                                });
+                            } else {
+                                self.discover_error = batch
+                                    .archive_error
+                                    .map(|err| format!("Showing Academic results (Archive unavailable: {err})"));
+                            }
+                            self.discover_academic_matches = batch.academic_matches;
+                            self.discover_archive_total = batch.archive_total;
+                            self.discover_archive_loaded = batch.archive_loaded;
+                            self.discover_filtered_adult = batch.filtered_adult;
+                            self.discover_detected_intent = batch.detected_intent;
+                            self.discover_shown = batch.items;
+                            discover::sort_items(&mut self.discover_shown, self.discover_sort);
                         }
-                        self.discover_academic_matches = batch.academic_matches;
-                        self.discover_archive_total = batch.archive_total;
-                        self.discover_archive_loaded = batch.archive_loaded;
-                        self.discover_detected_intent = batch.detected_intent;
-                        self.discover_shown = batch.items;
-                        discover::sort_items(&mut self.discover_shown, self.discover_sort);
-                    }
-                    Err(err) => {
-                        self.discover_error = Some(err);
+                        Err(err) => {
+                            self.discover_error = Some(err);
+                        }
                     }
                 }
             }
         }
         if let Ok(mut g) = self.discover_more_results.lock() {
-            if let Some(res) = g.take() {
-                self.discover_loading_more = false;
-                if let Ok((more, total)) = res {
-                    self.discover_archive_loaded += more.len();
-                    self.discover_archive_total = total.max(self.discover_archive_loaded);
-                    let existing: HashSet<String> =
-                        self.discover_shown.iter().map(|i| i.id.clone()).collect();
-                    for item in more {
-                        if !existing.contains(&item.id) {
-                            self.discover_shown.push(item);
+            if let Some((seq, res)) = g.take() {
+                if seq == self.discover_search_seq {
+                    self.discover_loading_more = false;
+                    match res {
+                        Ok((more, total, filtered)) => {
+                            let consumed = more.len() + filtered;
+                            if consumed == 0 {
+                                self.discover_archive_total = self.discover_archive_loaded;
+                            } else {
+                                self.discover_archive_loaded += consumed;
+                                self.discover_archive_total = total.max(self.discover_archive_loaded);
+                                self.discover_filtered_adult += filtered;
+                            }
+                            let existing: HashSet<String> =
+                                self.discover_shown.iter().map(|i| i.id.clone()).collect();
+                            for item in more {
+                                if !existing.contains(&item.id) {
+                                    self.discover_shown.push(item);
+                                }
+                            }
+                            discover::sort_items(&mut self.discover_shown, self.discover_sort);
+                        }
+                        Err(err) => {
+                            self.discover_error = Some(format!("Failed to load more results: {err}"));
                         }
                     }
-                    discover::sort_items(&mut self.discover_shown, self.discover_sort);
                 }
             }
         }
         if let Ok(mut g) = self.discover_pending_toast.lock() {
-            if let Some((msg, is_err)) = g.take() {
-                self.toast = Some((msg, is_err, Instant::now()));
+            if let Some((msg, is_err)) = g.pop_front() {
+                self.toast = Some((msg, is_err, Instant::now() + Duration::from_secs(4)));
                 if is_err {
                     sounds::play(SoundKind::Error, self.sound_enabled);
                 } else {
@@ -960,11 +1036,11 @@ impl DesktopApp {
                 match res {
                     Ok(msg) => {
                         self.update_error = None;
-                        self.toast = Some((msg, false, Instant::now()));
+                        self.toast = Some((msg, false, Instant::now() + Duration::from_secs(5)));
                     }
                     Err(err) => {
                         self.update_error = Some(err.clone());
-                        self.toast = Some((err, true, Instant::now()));
+                        self.toast = Some((err, true, Instant::now() + Duration::from_secs(5)));
                         sounds::play(SoundKind::Error, self.sound_enabled);
                     }
                 }
@@ -1018,14 +1094,13 @@ impl DesktopApp {
                 g.remove(&item_id);
             }
             if let Ok(mut t) = toast_slot.lock() {
-                *t = Some(outcome);
+                t.push_back(outcome);
             }
         });
         cx.notify();
     }
 
     fn render_discover_page(&mut self, p: MusicPalette, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync_discover_state();
         let showing_curated = self.discover_query.trim().is_empty() && self.discover_shown.is_empty();
         let mut items: Vec<discover::DiscoverItem> = if showing_curated {
             discover::curated_catalog()
@@ -1148,6 +1223,45 @@ impl DesktopApp {
                     cx.notify();
                 }))
                 .child(format!("Hide Dead ({dead_count})")),
+        )
+        .child(
+            div()
+                .id("disc-safe-search")
+                .cursor_pointer()
+                .px_2p5()
+                .py_1()
+                .rounded_lg()
+                .bg(if self.discover_safe_search {
+                    p.green_soft
+                } else {
+                    p.grouped_bg
+                })
+                .border_1()
+                .border_color(if self.discover_safe_search {
+                    p.green
+                } else {
+                    p.hairline
+                })
+                .text_xs()
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(if self.discover_safe_search {
+                    p.green
+                } else {
+                    p.text_secondary
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    sounds::play(SoundKind::Toggle, this.sound_enabled);
+                    this.discover_safe_search = !this.discover_safe_search;
+                    if !this.discover_query.trim().is_empty() {
+                        this.run_discover_search(cx);
+                    }
+                    cx.notify();
+                }))
+                .child(if self.discover_safe_search {
+                    "Safe Search: On"
+                } else {
+                    "Safe Search: Off"
+                }),
         );
 
         let mut list = div().flex().flex_col().gap_2();
@@ -1395,6 +1509,15 @@ impl DesktopApp {
 
         let summary_heading = if showing_curated {
             "Featured Open-Source, LLMs & ISOs".to_string()
+        } else if self.discover_filtered_adult > 0 {
+            format!(
+                "{} Academic + {} Archive · Detected: {} ({} shown · {} filtered)",
+                self.discover_academic_matches,
+                self.discover_archive_total,
+                self.discover_detected_intent.label(),
+                self.discover_shown.len(),
+                self.discover_filtered_adult
+            )
         } else {
             format!(
                 "{} Academic + {} Archive · Detected: {} ({} shown)",
@@ -1501,83 +1624,6 @@ impl DesktopApp {
             )
             .child(cat_row)
             .child(sort_row)
-            .when_some(self.discover_confirm_item.clone(), |d, warn_item| {
-                let warn_list = warn_item.warnings.join(" · ");
-                let warn_title = warn_item.title.clone();
-                let proceed_item = warn_item.clone();
-                d.child(
-                    div()
-                        .p_4()
-                        .rounded_xl()
-                        .bg(rgba(0xFF9F0A1A))
-                        .border_1()
-                        .border_color(rgb(0xFF9F0A))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .flex()
-                                .flex_col()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(gpui::FontWeight::EXTRA_BOLD)
-                                        .text_color(rgb(0xFF9F0A))
-                                        .child(format!("⚠ Pre-download check flagged \"{warn_title}\"")),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(p.text_secondary)
-                                        .child(warn_list),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .id("disc-warn-cancel")
-                                        .cursor_pointer()
-                                        .px_3()
-                                        .py_1p5()
-                                        .rounded_full()
-                                        .bg(p.fill)
-                                        .text_xs()
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(p.text)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.discover_confirm_item = None;
-                                            cx.notify();
-                                        }))
-                                        .child("Cancel"),
-                                )
-                                .child(
-                                    div()
-                                        .id("disc-warn-proceed")
-                                        .cursor_pointer()
-                                        .px_3()
-                                        .py_1p5()
-                                        .rounded_full()
-                                        .bg(rgb(0xFF9F0A))
-                                        .text_xs()
-                                        .font_weight(gpui::FontWeight::EXTRA_BOLD)
-                                        .text_color(rgb(0x000000))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.discover_confirm_item = None;
-                                            this.download_discover_item(proceed_item.clone(), cx);
-                                        }))
-                                        .child("Download Anyway"),
-                                ),
-                        ),
-                )
-            })
             .when_some(self.discover_error.clone(), |d, err| {
                 d.child(
                     div()
@@ -1712,6 +1758,21 @@ impl DesktopApp {
                 let sid = s.id;
                 let paused = s.state_label.to_lowercase().contains("paused");
                 let frac = (s.progress_pct / 100.0).clamp(0.0, 1.0) as f32;
+                let snoozed = self
+                    .stall_snoozed_until
+                    .get(&sid)
+                    .is_some_and(|u| *u > Instant::now());
+                let warn = if snoozed || paused {
+                    None
+                } else {
+                    stall_warning_info(
+                        &s.stall_status,
+                        s.stall_secs,
+                        s.peers.live_seeders,
+                        s.error_message.as_deref(),
+                    )
+                };
+                let confirm_del = self.uoff_confirm_cancel == Some(sid);
                 list = list.child(
                     div()
                         .w_full()
@@ -1719,7 +1780,13 @@ impl DesktopApp {
                         .rounded_xl()
                         .bg(rgb(0x111113))
                         .border_1()
-                        .border_color(rgb(0x262629))
+                        .border_color(if warn.as_ref().is_some_and(|(_, red)| *red) {
+                            rgb(0xFA2D48)
+                        } else if warn.is_some() {
+                            rgb(0xFF9F0A)
+                        } else {
+                            rgb(0x262629)
+                        })
                         .flex()
                         .flex_col()
                         .gap_3()
@@ -1763,6 +1830,47 @@ impl DesktopApp {
                                         .bg(rgb(0xFA2D48)),
                                 ),
                         )
+                        .when_some(warn, |d, (msg, is_red)| {
+                            d.child(
+                                div()
+                                    .p_2p5()
+                                    .rounded_lg()
+                                    .bg(if is_red { rgba(0xFA2D481F) } else { rgba(0xFF9F0A1F) })
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(160.))
+                                            .text_xs()
+                                            .text_color(if is_red { rgb(0xFF6961) } else { rgb(0xFFD60A) })
+                                            .child(format!("⚠ {msg}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("uoff-wait", sid))
+                                            .cursor_pointer()
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_full()
+                                            .bg(rgb(0x242426))
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(rgb(0xFFFFFF))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.stall_snoozed_until.insert(
+                                                    sid,
+                                                    Instant::now() + Duration::from_secs(120),
+                                                );
+                                                cx.notify();
+                                            }))
+                                            .child("Keep Waiting"),
+                                    ),
+                            )
+                        })
                         .child(
                             div()
                                 .flex()
@@ -1778,7 +1886,13 @@ impl DesktopApp {
                                             "{:.1} MB/s  ·  {} elapsed  ·  {}  ·  {} / {}",
                                             s.download_mbps,
                                             fmt_elapsed(s.elapsed_secs),
-                                            fmt_eta(s.eta_secs, false, paused),
+                                            fmt_eta_with_stall(
+                                                s.eta_secs,
+                                                false,
+                                                paused,
+                                                &s.stall_status,
+                                                s.stall_secs,
+                                            ),
                                             fmt_size(s.downloaded_bytes),
                                             fmt_size(s.total_bytes),
                                         )),
@@ -1804,32 +1918,91 @@ impl DesktopApp {
                                                 }))
                                                 .child(if paused { "Resume" } else { "Pause" }),
                                         )
-                                        .child(
-                                            div()
-                                                .id(("uoff-cancel", sid))
-                                                .cursor_pointer()
-                                                .px_3()
-                                                .py_1()
-                                                .rounded_full()
-                                                .bg(rgba(0xFA2D482E))
-                                                .text_xs()
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(rgb(0xFA2D48))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.cancel_torrent(sid, true);
-                                                    cx.notify();
-                                                }))
-                                                .child("Cancel"),
-                                        ),
+                                        .when(confirm_del, |d| {
+                                            d.child(
+                                                div()
+                                                    .id(("uoff-keep", sid))
+                                                    .cursor_pointer()
+                                                    .px_3()
+                                                    .py_1()
+                                                    .rounded_full()
+                                                    .bg(rgb(0x242426))
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(0xFFFFFF))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.uoff_confirm_cancel = None;
+                                                        cx.notify();
+                                                    }))
+                                                    .child("Keep"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("uoff-rm-only", sid))
+                                                    .cursor_pointer()
+                                                    .px_3()
+                                                    .py_1()
+                                                    .rounded_full()
+                                                    .bg(rgb(0x3A3A3C))
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(0xFFFFFF))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.cancel_torrent(sid, false);
+                                                        cx.notify();
+                                                    }))
+                                                    .child("Remove Only"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("uoff-del-confirm", sid))
+                                                    .cursor_pointer()
+                                                    .px_3()
+                                                    .py_1()
+                                                    .rounded_full()
+                                                    .bg(rgb(0xFA2D48))
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(rgb(0xFFFFFF))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.cancel_torrent(sid, true);
+                                                        cx.notify();
+                                                    }))
+                                                    .child("Delete Files"),
+                                            )
+                                        })
+                                        .when(!confirm_del, |d| {
+                                            d.child(
+                                                div()
+                                                    .id(("uoff-cancel", sid))
+                                                    .cursor_pointer()
+                                                    .px_3()
+                                                    .py_1()
+                                                    .rounded_full()
+                                                    .bg(rgba(0xFA2D482E))
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(0xFA2D48))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.uoff_confirm_cancel = Some(sid);
+                                                        cx.notify();
+                                                    }))
+                                                    .child("Remove / Delete"),
+                                            )
+                                        }),
                                 ),
                         ),
                 );
             }
         }
 
+        let toast = self.toast.clone();
         div()
             .font_family(APP_FONT)
             .size_full()
+            .id("uoff-scroll")
+            .overflow_y_scroll()
+            .relative()
             .bg(rgb(0x000000))
             .text_color(rgb(0xFFFFFF))
             .p_8()
@@ -1886,6 +2059,22 @@ impl DesktopApp {
                     }))
                     .child("Back to Normal Mode"),
             )
+            .when_some(toast, |d, (msg, is_err, _)| {
+                d.child(
+                    div()
+                        .absolute()
+                        .bottom_6()
+                        .right_6()
+                        .px_4()
+                        .py_2()
+                        .rounded_full()
+                        .bg(if is_err { rgb(0xFA2D48) } else { rgb(0x242426) })
+                        .text_color(rgb(0xFFFFFF))
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .child(msg),
+                )
+            })
     }
 
     // -------------------------------------------------------------------------
@@ -2963,7 +3152,7 @@ impl DesktopApp {
                                             Err(e) => (format!("File selection failed: {e:#}"), true),
                                         };
                                         if let Ok(mut t) = toast_slot.lock() {
-                                            *t = Some(outcome);
+                                            t.push_back(outcome);
                                         }
                                     });
                                     this.files_loaded_for = None;
@@ -3080,6 +3269,112 @@ impl DesktopApp {
             .gap_5()
             .child(self.render_page_header("Live", p, cx))
             .child(tile_row)
+            .when_some(
+                active.as_ref().and_then(|s| {
+                    let paused = s.state_label.to_lowercase().contains("paused");
+                    let snoozed = self
+                        .stall_snoozed_until
+                        .get(&s.id)
+                        .is_some_and(|u| *u > Instant::now());
+                    if s.finished || paused || snoozed {
+                        None
+                    } else {
+                        stall_warning_info(
+                            &s.stall_status,
+                            s.stall_secs,
+                            s.peers.live_seeders,
+                            s.error_message.as_deref(),
+                        )
+                        .map(|(msg, is_red)| (s.id, s.name.clone(), msg, is_red))
+                    }
+                }),
+                |d, (sid, sname, msg, is_red)| {
+                    let sname_rm = sname.clone();
+                    let sname_del = sname;
+                    d.child(
+                        div()
+                            .w_full()
+                            .p_4()
+                            .rounded_2xl()
+                            .bg(if is_red { rgba(0xFA2D481A) } else { rgba(0xFF9F0A1A) })
+                            .border_1()
+                            .border_color(if is_red { rgb(0xFA2D48) } else { rgb(0xFF9F0A) })
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(220.))
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(if is_red { rgb(0xFF6961).into() } else { p.amber })
+                                    .child(format!("⚠ {msg}")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id(("live-stall-wait", sid))
+                                            .cursor_pointer()
+                                            .px_3()
+                                            .py_1()
+                                            .rounded_full()
+                                            .bg(p.fill)
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(p.text)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.stall_snoozed_until.insert(
+                                                    sid,
+                                                    Instant::now() + Duration::from_secs(120),
+                                                );
+                                                cx.notify();
+                                            }))
+                                            .child("Keep Waiting"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("live-stall-rm", sid))
+                                            .cursor_pointer()
+                                            .px_3()
+                                            .py_1()
+                                            .rounded_full()
+                                            .bg(p.fill)
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(p.text)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.remove_confirm = Some((sid, sname_rm.clone(), false));
+                                                cx.notify();
+                                            }))
+                                            .child("Remove"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("live-stall-del", sid))
+                                            .cursor_pointer()
+                                            .px_3()
+                                            .py_1()
+                                            .rounded_full()
+                                            .bg(p.accent_soft)
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(p.accent)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.remove_confirm = Some((sid, sname_del.clone(), true));
+                                                cx.notify();
+                                            }))
+                                            .child("Delete"),
+                                    ),
+                            ),
+                    )
+                },
+            )
             .child(viewer)
     }
 
@@ -3754,7 +4049,7 @@ impl DesktopApp {
                                 }
                                 cx.notify();
                             }))
-                            .child(if voice_on { "Voice: On (Andrew)" } else { "Voice: Muted" }),
+                            .child(if voice_on { "Voice: On" } else { "Voice: Muted" }),
                     ),
             )
     }
@@ -4102,6 +4397,37 @@ impl DesktopApp {
         for (i, s) in sessions.into_iter().enumerate() {
             let sid = s.id;
             let paused = s.state_label.to_lowercase().contains("paused");
+            let snoozed = self
+                .stall_snoozed_until
+                .get(&sid)
+                .is_some_and(|u| *u > Instant::now());
+            let stall_warn = if s.finished || paused || snoozed {
+                None
+            } else {
+                stall_warning_info(
+                    &s.stall_status,
+                    s.stall_secs,
+                    s.peers.live_seeders,
+                    s.error_message.as_deref(),
+                )
+            };
+            let timing_str = if s.finished {
+                format!("Done in {}", fmt_elapsed(s.elapsed_secs))
+            } else if paused {
+                format!("Paused · {} elapsed", fmt_elapsed(s.elapsed_secs))
+            } else {
+                format!(
+                    "{} · {}",
+                    fmt_elapsed(s.elapsed_secs),
+                    fmt_eta_with_stall(
+                        s.eta_secs,
+                        false,
+                        false,
+                        &s.stall_status,
+                        s.stall_secs,
+                    )
+                )
+            };
             let (c1, _c2, c3) = artwork_gradient(&s.name);
             list = list.child(
                 div()
@@ -4166,12 +4492,53 @@ impl DesktopApp {
                                         "↓ {:.1} MB/s · ↑ {:.2} MB/s · {} · {} / {} (seeded {})",
                                         s.download_mbps,
                                         s.upload_mbps,
-                                        fmt_session_timing(s.elapsed_secs, s.eta_secs, s.finished, paused),
+                                        timing_str,
                                         fmt_size(s.downloaded_bytes),
                                         fmt_size(s.total_bytes),
                                         fmt_size(s.uploaded_bytes),
                                     )),
-                            ),
+                            )
+                            .when_some(stall_warn, |d, (msg, is_red)| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(if is_red {
+                                                    p.accent
+                                                } else {
+                                                    p.amber
+                                                })
+                                                .child(format!("⚠ {msg}")),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("row-wait", sid))
+                                                .cursor_pointer()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_full()
+                                                .bg(p.fill)
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(p.text)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.stall_snoozed_until.insert(
+                                                        sid,
+                                                        Instant::now() + Duration::from_secs(120),
+                                                    );
+                                                    cx.notify();
+                                                }))
+                                                .child("Keep Waiting"),
+                                        ),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -4191,6 +4558,7 @@ impl DesktopApp {
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(p.text)
                                         .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
                                             this.toggle_pause(sid, paused);
                                             cx.notify();
                                         }))
@@ -4395,6 +4763,7 @@ impl DesktopApp {
 
         div()
             .id("add-modal-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
             .bg(rgba(0x00000088))
@@ -4402,6 +4771,7 @@ impl DesktopApp {
             .items_center()
             .justify_center()
             .p_6()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, _, cx| {
                 this.show_add_modal = false;
                 sounds::play(SoundKind::Click, this.sound_enabled);
@@ -4662,6 +5032,23 @@ impl Render for DesktopApp {
             .text_color(p.text)
             .flex()
             .relative()
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" {
+                    if this.remove_confirm.is_some() {
+                        this.remove_confirm = None;
+                        cx.notify();
+                    } else if this.discover_confirm_item.is_some() {
+                        this.discover_confirm_item = None;
+                        cx.notify();
+                    } else if this.file_picker_modal.is_some() {
+                        this.file_picker_modal = None;
+                        cx.notify();
+                    } else if this.show_add_modal {
+                        this.show_add_modal = false;
+                        cx.notify();
+                    }
+                }
+            }))
             .child(self.render_sidebar(p, cx))
             .child(
                 div()
@@ -4780,7 +5167,7 @@ impl Render for DesktopApp {
             .when(self.show_add_modal, |d| {
                 d.child(self.render_add_modal(p, window, cx))
             })
-            .when_some(self.file_picker_modal.clone(), |d, (tid, tname, files, sel)| {
+            .when_some(self.file_picker_modal.clone(), |d, (_tid, tname, files, sel)| {
                 let all_idx: Vec<usize> = files.iter().map(|f| f.index).collect();
                 let total_bytes: u64 = files.iter().map(|f| f.length).sum();
                 let selected_bytes: u64 = files
@@ -4994,6 +5381,7 @@ impl Render for DesktopApp {
                 d.child(
                     div()
                         .id("fp-modal-backdrop")
+                        .occlude()
                         .absolute()
                         .inset_0()
                         .bg(rgba(0x000000AA))
@@ -5001,9 +5389,19 @@ impl Render for DesktopApp {
                         .items_center()
                         .justify_center()
                         .p_6()
+                        .on_scroll(|_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.file_picker_modal = None;
+                            cx.notify();
+                        }))
                         .child(
                             div()
-                                .w(px(620.))
+                                .id("fp-modal-card")
+                                .w_full()
+                                .max_w(px(620.))
+                                .max_h(px(540.))
                                 .p_5()
                                 .rounded_2xl()
                                 .bg(p.card)
@@ -5013,28 +5411,64 @@ impl Render for DesktopApp {
                                 .flex()
                                 .flex_col()
                                 .gap_3()
+                                .on_click(|_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_scroll(|_, _, cx| {
+                                    cx.stop_propagation();
+                                })
                                 .child(
                                     div()
                                         .flex()
-                                        .flex_col()
-                                        .gap_1()
+                                        .items_start()
+                                        .justify_between()
+                                        .gap_3()
                                         .child(
                                             div()
-                                                .text_lg()
-                                                .font_weight(gpui::FontWeight::EXTRA_BOLD)
-                                                .text_color(p.text)
-                                                .child("Choose Sub-Files to Download"),
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_lg()
+                                                        .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                                        .text_color(p.text)
+                                                        .child("Choose Sub-Files to Download"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(p.text_secondary)
+                                                        .truncate()
+                                                        .child(format!(
+                                                            "{tname} · {chosen_count} of {total_count} files · {} / {}",
+                                                            fmt_size(selected_bytes),
+                                                            fmt_size(total_bytes)
+                                                        )),
+                                                ),
                                         )
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .id("fp-close-x")
+                                                .cursor_pointer()
+                                                .flex_shrink_0()
+                                                .size(px(28.))
+                                                .rounded_full()
+                                                .bg(p.fill)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_sm()
+                                                .font_weight(gpui::FontWeight::BOLD)
                                                 .text_color(p.text_secondary)
-                                                .truncate()
-                                                .child(format!(
-                                                    "{tname} · {chosen_count} of {total_count} files · {} / {}",
-                                                    fmt_size(selected_bytes),
-                                                    fmt_size(total_bytes)
-                                                )),
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    sounds::play(SoundKind::Click, this.sound_enabled);
+                                                    this.file_picker_modal = None;
+                                                    cx.notify();
+                                                }))
+                                                .child("×"),
                                         ),
                                 )
                                 .child(
@@ -5125,10 +5559,9 @@ impl Render for DesktopApp {
                                                                             Err(e) => (format!("File selection failed: {e:#}"), true),
                                                                         };
                                                                         if let Ok(mut t) = toast_slot.lock() {
-                                                                            *t = Some(outcome);
+                                                                            t.push_back(outcome);
                                                                         }
                                                                     });
-                                                                    let _ = tid;
                                                                     this.files_loaded_for = None;
                                                                 }
                                                             }
@@ -5141,10 +5574,144 @@ impl Render for DesktopApp {
                         ),
                 )
             })
+            .when_some(self.discover_confirm_item.clone(), |d, warn_item| {
+                let warn_list = warn_item.warnings.join(" · ");
+                let warn_title = warn_item.title.clone();
+                let proceed_item = warn_item.clone();
+                d.child(
+                    div()
+                        .id("disc-warn-backdrop")
+                        .occlude()
+                        .absolute()
+                        .inset_0()
+                        .bg(rgba(0x00000099))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .p_6()
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.discover_confirm_item = None;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .id("disc-warn-card")
+                                .w_full()
+                                .max_w(px(460.))
+                                .p_6()
+                                .rounded_2xl()
+                                .bg(p.card_elevated)
+                                .border_1()
+                                .border_color(rgb(0xFF9F0A))
+                                .shadow_lg()
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .on_click(|_, _, cx| cx.stop_propagation())
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_start()
+                                        .justify_between()
+                                        .gap_3()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .text_base()
+                                                .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                                .text_color(rgb(0xFF9F0A))
+                                                .child("Pre-Download Check Warning"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("disc-warn-x")
+                                                .cursor_pointer()
+                                                .flex_shrink_0()
+                                                .size(px(28.))
+                                                .rounded_full()
+                                                .bg(p.fill)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_sm()
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(p.text_secondary)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.discover_confirm_item = None;
+                                                    cx.notify();
+                                                }))
+                                                .child("×"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(p.text)
+                                        .child(warn_title),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_secondary)
+                                        .child(warn_list),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap_2()
+                                        .pt_1()
+                                        .child(
+                                            div()
+                                                .id("disc-warn-cancel")
+                                                .flex_1()
+                                                .cursor_pointer()
+                                                .h(px(38.))
+                                                .rounded_xl()
+                                                .bg(p.fill)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(p.text)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.discover_confirm_item = None;
+                                                    cx.notify();
+                                                }))
+                                                .child("Cancel"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("disc-warn-proceed")
+                                                .flex_1()
+                                                .cursor_pointer()
+                                                .h(px(38.))
+                                                .rounded_xl()
+                                                .bg(rgb(0xFF9F0A))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                                .text_color(rgb(0x000000))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.discover_confirm_item = None;
+                                                    this.download_discover_item(proceed_item.clone(), cx);
+                                                }))
+                                                .child("Download Anyway"),
+                                        ),
+                                ),
+                        ),
+                )
+            })
             .when_some(self.remove_confirm.clone(), |d, (tid, tname, del_files)| {
                 d.child(
                     div()
                         .id("rm-confirm-backdrop")
+                        .occlude()
                         .absolute()
                         .inset_0()
                         .bg(rgba(0x00000088))
@@ -5152,6 +5719,7 @@ impl Render for DesktopApp {
                         .items_center()
                         .justify_center()
                         .p_6()
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.remove_confirm = None;
                             cx.notify();
@@ -5173,14 +5741,42 @@ impl Render for DesktopApp {
                                 .on_click(|_, _, cx| cx.stop_propagation())
                                 .child(
                                     div()
-                                        .text_lg()
-                                        .font_weight(gpui::FontWeight::EXTRA_BOLD)
-                                        .text_color(if del_files { p.accent } else { p.text })
-                                        .child(if del_files {
-                                            "Delete Torrent & Files?"
-                                        } else {
-                                            "Remove from App?"
-                                        }),
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_3()
+                                        .child(
+                                            div()
+                                                .text_lg()
+                                                .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                                .text_color(if del_files { p.accent } else { p.text })
+                                                .child(if del_files {
+                                                    "Delete Torrent & Files?"
+                                                } else {
+                                                    "Remove from App?"
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("rm-confirm-x")
+                                                .cursor_pointer()
+                                                .flex_shrink_0()
+                                                .size(px(28.))
+                                                .rounded_full()
+                                                .bg(p.fill)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_sm()
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(p.text_secondary)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.remove_confirm = None;
+                                                    sounds::play(SoundKind::Click, this.sound_enabled);
+                                                    cx.notify();
+                                                }))
+                                                .child("×"),
+                                        ),
                                 )
                                 .child(
                                     div()

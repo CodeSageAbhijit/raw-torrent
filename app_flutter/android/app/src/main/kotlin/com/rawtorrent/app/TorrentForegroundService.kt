@@ -36,13 +36,15 @@ class TorrentForegroundService : Service() {
     private var wifiLock: WifiManager.WifiLock? = null
     private var connectivityManager: ConnectivityManager? = null
     private var thermalListener: PowerManager.OnThermalStatusChangedListener? = null
+    @Volatile
+    private var lastThermalLevel: Int = 0
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
             pushNetworkContext(caps)
         }
         override fun onLost(network: Network) {
-            NativeEngine.nativeUpdateNetwork(kind = 3, thermal = 0, isForeground = false, isCharging = false, isCgnat = true)
+            NativeEngine.nativeUpdateNetwork(kind = 3, thermal = lastThermalLevel, isForeground = false, isCharging = false, isCgnat = true)
         }
     }
 
@@ -183,12 +185,18 @@ class TorrentForegroundService : Service() {
                 } else {
                     ""
                 }
-                val body = String.format(
-                    "↓ %.1f MB/s • %d peers%s",
-                    snap.totalDownloadMbps,
-                    snap.sessions.sumOf { it.peers.live },
-                    timePart,
-                )
+                val body = when (primary?.stallStatus) {
+                    "no_seeders" -> "No seeders online (${fmtDuration(primary.stallSecs)}) • Open to manage"
+                    "no_peers" -> "No peers found yet (${fmtDuration(primary.stallSecs)})"
+                    "stalled" -> "Stalled for ${fmtDuration(primary.stallSecs)} • Open to manage"
+                    "error" -> primary.errorMessage?.takeIf { it.isNotBlank() } ?: "Error — open app"
+                    else -> String.format(
+                        "↓ %.1f MB/s • %d peers%s",
+                        snap.totalDownloadMbps,
+                        snap.sessions.sumOf { it.peers.live },
+                        timePart,
+                    )
+                }
                 updateNotification(title, body)
                 delay(1500)
             }
@@ -217,6 +225,7 @@ class TorrentForegroundService : Service() {
                     PowerManager.THERMAL_STATUS_SEVERE -> 2
                     else -> 3
                 }
+                lastThermalLevel = thermal
                 val caps = cm.getNetworkCapabilities(cm.activeNetwork)
                 val (kind, cgnat) = classifyNetwork(caps)
                 NativeEngine.nativeUpdateNetwork(kind, thermal, false, false, cgnat)
@@ -247,7 +256,7 @@ class TorrentForegroundService : Service() {
             // Switched to cellular while Wi-Fi Only is enabled: pause active downloads cleanly.
             NativeEngine.snapshot().sessions.filter { !it.finished }.forEach { NativeEngine.nativePause(it.id) }
         }
-        NativeEngine.nativeUpdateNetwork(kind, thermal = 0, isForeground = false, isCharging = false, isCgnat = cgnat)
+        NativeEngine.nativeUpdateNetwork(kind, thermal = lastThermalLevel, isForeground = false, isCharging = false, isCgnat = cgnat)
     }
 
     private fun classifyNetwork(caps: NetworkCapabilities?): Pair<Int, Boolean> {
@@ -263,27 +272,33 @@ class TorrentForegroundService : Service() {
 
     private fun acquireLocks() {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "RawTorrent::EngineLock").apply {
-            setReferenceCounted(false)
-            acquire(6 * 60 * 60 * 1000L)
+        if (wakeLock?.isHeld != true) {
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "RawTorrent::EngineLock").apply {
+                setReferenceCounted(false)
+                acquire(6 * 60 * 60 * 1000L)
+            }
         }
 
-        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-        } else {
-            @Suppress("DEPRECATION")
-            WifiManager.WIFI_MODE_FULL_HIGH_PERF
-        }
-        wifiLock = wm.createWifiLock(mode, "RawTorrent::WifiLock").apply {
-            setReferenceCounted(false)
-            acquire()
+        if (wifiLock?.isHeld != true) {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wm.createWifiLock(mode, "RawTorrent::WifiLock").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
         }
     }
 
     private fun releaseLocks() {
         try { wakeLock?.takeIf { it.isHeld }?.release() } catch (_: Throwable) { }
+        wakeLock = null
         try { wifiLock?.takeIf { it.isHeld }?.release() } catch (_: Throwable) { }
+        wifiLock = null
     }
 
     private fun createChannel() {
@@ -345,10 +360,12 @@ class TorrentForegroundService : Service() {
 
         fun start(context: Context) {
             val intent = Intent(context, TorrentForegroundService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
             }
         }
 

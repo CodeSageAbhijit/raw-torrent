@@ -148,12 +148,15 @@ pub struct SearchBatch {
     pub archive_total: usize,
     pub archive_loaded: usize,
     pub detected_intent: QueryIntent,
+    pub filtered_adult: usize,
+    pub archive_error: Option<String>,
 }
 
-pub const CATEGORIES: [&str; 8] = [
+pub const CATEGORIES: [&str; 9] = [
     "All",
     "LLMs & AI",
     "Datasets",
+    "Courses",
     "Books",
     "Open Movies",
     "Audio",
@@ -380,8 +383,145 @@ fn extract_tag<'a>(block: &'a str, tag: &str) -> Option<&'a str> {
     }
 }
 
+fn contains_word(hay: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let bytes = hay.as_bytes();
+    let nlen = needle.len();
+    let mut start = 0;
+    while let Some(rel) = hay[start..].find(needle) {
+        let pos = start + rel;
+        let end = pos + nlen;
+        let left_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = pos + needle.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+    }
+    false
+}
+
+fn is_explicit_content(title: &str, desc: &str, subjects: &str, collections: &str) -> bool {
+    let hay = format!("{title} {desc} {subjects} {collections}").to_ascii_lowercase();
+    const SUBSTRING_BRANDS: &[&str] = &[
+        "pornhub",
+        "xvideos",
+        "xhamster",
+        "brazzers",
+        "onlyfans",
+        "redtube",
+        "youporn",
+        "chaturbate",
+        "stripchat",
+        "camsoda",
+        "xnxx",
+        "pornography",
+        "hentai",
+        "bangbros",
+        "naughtyamerica",
+        "realitykings",
+        "hardcore porn",
+        "sex tape",
+    ];
+    if SUBSTRING_BRANDS.iter().any(|k| hay.contains(k)) {
+        return true;
+    }
+    const WORD_FLAGS: &[&str] = &["porn", "nsfw", "xxx", "erotica", "adult video", "sex"];
+    if WORD_FLAGS.iter().any(|w| contains_word(&hay, w)) {
+        // Allow legitimate educational/academic mentions of "sex" (e.g., biology/census).
+        let only_sex = !["porn", "nsfw", "xxx", "erotica", "adult video"]
+            .iter()
+            .any(|w| contains_word(&hay, w));
+        if !only_sex {
+            return true;
+        }
+    }
+    let col_lc = collections.to_ascii_lowercase();
+    ["adult", "nsfw", "erotica", "porn"]
+        .iter()
+        .any(|c| contains_word(&col_lc, c))
+}
+
+fn clean_description_text(raw: &str) -> String {
+    let stripped = strip_html(raw);
+    if stripped.is_empty() {
+        return stripped;
+    }
+    const SPAM_MARKERS: &[&str] = &[
+        "hellofresh.com",
+        "squarespace.com",
+        "nordvpn.com",
+        "raid shadow legends",
+        "manscaped.com",
+        "expressvpn.com",
+        "surfshark.com",
+        "audible.com/",
+        "brilliant.org/",
+        "skillshare.com/",
+        "use code ",
+        "promo code ",
+        "first box ships free",
+        "50% off",
+        "60% off",
+        "click the link in the description",
+        "this video is sponsored by",
+        "sponsored by ",
+    ];
+    let mut kept: Vec<&str> = Vec::new();
+    let chars: Vec<(usize, char)> = stripped.char_indices().collect();
+    let mut start = 0usize;
+    for idx in 0..chars.len() {
+        let (byte_i, ch) = chars[idx];
+        let next_is_boundary = idx + 1 == chars.len() || chars[idx + 1].1.is_whitespace();
+        let is_sentence_end = (ch == '.' || ch == '!' || ch == '?') && next_is_boundary;
+        if is_sentence_end || idx + 1 == chars.len() {
+            let end = byte_i + ch.len_utf8();
+            let part = stripped[start..end].trim();
+            start = end;
+            if part.is_empty() {
+                continue;
+            }
+            let low = part.to_ascii_lowercase();
+            let is_spam = SPAM_MARKERS.iter().any(|m| low.contains(m))
+                || (low.starts_with("go to http") && (low.contains("off") || low.contains("code")));
+            if !is_spam {
+                kept.push(part);
+            }
+        }
+    }
+    let cleaned = kept.join(" ");
+    if cleaned.trim().is_empty() {
+        String::new()
+    } else {
+        cleaned
+    }
+}
+
+fn escape_lucene_token(raw: &str) -> String {
+    let t = raw.trim().trim_start_matches('-');
+    if t.is_empty() {
+        return String::new();
+    }
+    let upper = t.to_ascii_uppercase();
+    if matches!(upper.as_str(), "AND" | "OR" | "NOT" | "TO") {
+        format!("\"{t}\"")
+    } else {
+        t.to_string()
+    }
+}
+
 fn is_llm_or_ai(title_lc: &str, desc_lc: &str) -> bool {
-    const KEYS: &[&str] = &[
+    const PHRASES: &[&str] = &[
+        "stable diffusion",
+        "fine-tune",
+        "finetune",
+        "language model",
+        "vision model",
+        "foundation model",
+    ];
+    const WORDS: &[&str] = &[
         "gguf",
         "llm",
         "llama",
@@ -392,22 +532,27 @@ fn is_llm_or_ai(title_lc: &str, desc_lc: &str) -> bool {
         "deepseek",
         "lora",
         "safetensors",
-        "stable diffusion",
         "whisper",
         "transformer",
         "gpt",
         "bert",
         "weights",
         "checkpoint",
-        "model",
         "neural",
         "falcon",
-        "phi-",
-        "fine-tune",
-        "finetune",
         "embedding",
     ];
-    KEYS.iter().any(|k| title_lc.contains(k) || desc_lc.contains(k))
+    let has_phi = title_lc.contains("phi-2")
+        || title_lc.contains("phi-3")
+        || title_lc.contains("phi-4")
+        || desc_lc.contains("phi-3");
+    has_phi
+        || PHRASES
+            .iter()
+            .any(|p| title_lc.contains(p) || desc_lc.contains(p))
+        || WORDS
+            .iter()
+            .any(|w| contains_word(title_lc, w) || contains_word(desc_lc, w))
 }
 
 fn parse_academic_xml(xml: &str) -> Vec<AcademicEntry> {
@@ -523,6 +668,19 @@ async fn load_academic_index() -> Vec<AcademicEntry> {
     parsed
 }
 
+fn json_str_or_joined(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|x| x.as_str())
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => String::new(),
+    }
+}
+
 fn json_str_or_first(v: Option<&Value>) -> String {
     match v {
         Some(Value::String(s)) => s.clone(),
@@ -603,6 +761,7 @@ pub fn classify_query_intent(query: &str, category_filter: &str) -> QueryIntent 
     match category_filter {
         "LLMs & AI" => return QueryIntent::LlmOrModel,
         "Datasets" => return QueryIntent::Dataset,
+        "Courses" => return QueryIntent::VideoOrMovie,
         "Books" => return QueryIntent::Book,
         "Open Movies" => return QueryIntent::VideoOrMovie,
         "Audio" => return QueryIntent::Audio,
@@ -610,23 +769,28 @@ pub fn classify_query_intent(query: &str, category_filter: &str) -> QueryIntent 
         _ => {}
     }
     let q = query.to_ascii_lowercase();
-    let has = |keys: &[&str]| keys.iter().any(|k| q.contains(k));
-    if has(&[
-        "gguf", "llm", "llama", "qwen", "gemma", "mistral", "mixtral", "deepseek",
-        "lora", "safetensors", "stable diffusion", "whisper", "flux", "weights",
-        "7b", "8b", "14b", "30b", "32b", "70b", "q4_k", "q5_k", "q6_k", "q8_0",
-        "fp16", "bf16", "model", "gpt", "bert", "phi-",
-    ]) {
+    let has_word = |keys: &[&str]| keys.iter().any(|k| contains_word(&q, k));
+    if q.contains("stable diffusion")
+        || q.contains("phi-2")
+        || q.contains("phi-3")
+        || q.contains("phi-4")
+        || has_word(&[
+            "gguf", "llm", "llama", "qwen", "gemma", "mistral", "mixtral", "deepseek",
+            "lora", "safetensors", "whisper", "flux", "weights",
+            "7b", "8b", "14b", "30b", "32b", "70b", "q4_k_m", "q4_k_s", "q5_k_m", "q6_k", "q8_0",
+            "fp16", "bf16", "model", "gpt", "bert",
+        ])
+    {
         QueryIntent::LlmOrModel
-    } else if has(&["dataset", "corpus", "mnist", "coco", "imagenet", "parquet", "jsonl", "csv", "benchmark"]) {
+    } else if has_word(&["dataset", "corpus", "mnist", "coco", "imagenet", "parquet", "jsonl", "csv", "benchmark"]) {
         QueryIntent::Dataset
-    } else if has(&["iso", "linux", "ubuntu", "debian", "fedora", "arch", "kali", "mint", "installer"]) {
+    } else if has_word(&["iso", "linux", "ubuntu", "debian", "fedora", "arch", "kali", "mint", "installer"]) {
         QueryIntent::SoftwareOrOs
-    } else if has(&["book", "ebook", "pdf", "epub", "paper", "arxiv", "textbook", "guide", "manual"]) {
+    } else if has_word(&["book", "ebook", "pdf", "epub", "paper", "arxiv", "textbook", "guide", "manual"]) {
         QueryIntent::Book
-    } else if has(&["audiobook", "podcast", "flac", "mp3", "album", "audio", "music"]) {
+    } else if has_word(&["audiobook", "podcast", "flac", "mp3", "album", "audio", "music"]) {
         QueryIntent::Audio
-    } else if has(&["movie", "film", "4k", "1080p", "720p", "video", "documentary", "lecture", "course"]) {
+    } else if has_word(&["movie", "film", "4k", "1080p", "720p", "video", "documentary", "lecture", "course", "courses"]) {
         QueryIntent::VideoOrMovie
     } else {
         QueryIntent::General
@@ -647,7 +811,6 @@ pub fn extract_format_tags(title: &str, desc: &str) -> Vec<String> {
         ("q5_k_m", "Q5_K_M"),
         ("q6_k", "Q6_K"),
         ("q8_0", "Q8_0"),
-        ("_q8", "Q8"),
         ("f16", "FP16"),
         ("fp16", "FP16"),
         ("bf16", "BF16"),
@@ -664,7 +827,12 @@ pub fn extract_format_tags(title: &str, desc: &str) -> Vec<String> {
         ("sha-256", "SHA-256"),
     ];
     for (pat, label) in MAP {
-        if hay.contains(pat) && !tags.iter().any(|t| t == label) {
+        let hit = if *pat == "sha-256" {
+            hay.contains(pat)
+        } else {
+            contains_word(&hay, pat)
+        };
+        if hit && !tags.iter().any(|t| t == label) {
             tags.push((*label).to_string());
             if tags.len() >= 4 {
                 break;
@@ -704,18 +872,22 @@ pub fn inspect_item_safety(
     let wrong_type = match intent {
         QueryIntent::LlmOrModel => {
             !matches!(category, "LLMs & AI" | "Datasets")
-                && !hay.contains("gguf")
-                && !hay.contains("safetensors")
-                && !hay.contains("lora")
-                && !hay.contains("model")
+                && !contains_word(&hay, "gguf")
+                && !contains_word(&hay, "safetensors")
+                && !contains_word(&hay, "lora")
+                && !contains_word(&hay, "model")
         }
         QueryIntent::SoftwareOrOs => {
-            !matches!(category, "Linux ISOs" | "Software") && !hay.contains("iso")
+            !matches!(category, "Linux ISOs" | "Software") && !contains_word(&hay, "iso")
         }
-        QueryIntent::Dataset => !matches!(category, "Datasets" | "LLMs & AI"),
-        QueryIntent::Book => !matches!(category, "Books") && !hay.contains("pdf") && !hay.contains("epub"),
+        QueryIntent::Dataset => !matches!(category, "Datasets" | "LLMs & AI" | "Courses"),
+        QueryIntent::Book => {
+            !matches!(category, "Books" | "Courses")
+                && !contains_word(&hay, "pdf")
+                && !contains_word(&hay, "epub")
+        }
         QueryIntent::Audio => !matches!(category, "Audio"),
-        QueryIntent::VideoOrMovie => !matches!(category, "Open Movies"),
+        QueryIntent::VideoOrMovie => !matches!(category, "Open Movies" | "Courses"),
         QueryIntent::General => false,
     };
     if wrong_type {
@@ -839,11 +1011,17 @@ async fn scrape_single_tracker(
         return result;
     }
 
-    // Step 1: BEP-15 connect request (magic 0x41727101980, action 0, tx_id)
+    // Step 1: BEP-15 connect request (magic 0x41727101980, action 0, unique tx_id)
+    let base_tx = (SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0x1337_5241))
+        ^ (std::process::id().wrapping_mul(2654435761));
+    let conn_tx = base_tx | 1;
     let mut conn_req = [0u8; 16];
     conn_req[0..8].copy_from_slice(&0x41727101980u64.to_be_bytes());
     conn_req[8..12].copy_from_slice(&0u32.to_be_bytes());
-    conn_req[12..16].copy_from_slice(&0x52415754u32.to_be_bytes());
+    conn_req[12..16].copy_from_slice(&conn_tx.to_be_bytes());
     if sock.send(&conn_req).await.is_err() {
         return result;
     }
@@ -852,20 +1030,24 @@ async fn scrape_single_tracker(
     else {
         return result;
     };
-    if n < 16 || u32::from_be_bytes(conn_resp[0..4].try_into().unwrap()) != 0 {
+    if n < 16
+        || u32::from_be_bytes(conn_resp[0..4].try_into().unwrap()) != 0
+        || u32::from_be_bytes(conn_resp[4..8].try_into().unwrap()) != conn_tx
+    {
         return result;
     }
     let conn_id = &conn_resp[8..16];
 
     // Step 2: scrape in chunks of 74 hashes (BEP-15 UDP MTU limit).
-    let mut tx: u32 = 1;
+    let mut tx: u32 = conn_tx.wrapping_add(1);
     for chunk in hashes.chunks(74) {
         let mut valid_hashes = Vec::with_capacity(chunk.len());
         let mut pkt = Vec::with_capacity(16 + chunk.len() * 20);
+        let req_tx = tx;
+        tx = tx.wrapping_add(1);
         pkt.extend_from_slice(conn_id);
         pkt.extend_from_slice(&2u32.to_be_bytes()); // action = scrape
-        pkt.extend_from_slice(&tx.to_be_bytes());
-        tx = tx.wrapping_add(1);
+        pkt.extend_from_slice(&req_tx.to_be_bytes());
         for h in chunk {
             if let Some(raw) = hex_to_20(h) {
                 pkt.extend_from_slice(&raw);
@@ -880,7 +1062,10 @@ async fn scrape_single_tracker(
         else {
             continue;
         };
-        if rn < 8 || u32::from_be_bytes(buf[0..4].try_into().unwrap()) != 2 {
+        if rn < 8
+            || u32::from_be_bytes(buf[0..4].try_into().unwrap()) != 2
+            || u32::from_be_bytes(buf[4..8].try_into().unwrap()) != req_tx
+        {
             continue;
         }
         let count = ((rn - 8) / 12).min(valid_hashes.len());
@@ -947,6 +1132,53 @@ fn parse_bencode_scrape(data: &[u8]) -> HashMap<String, (u32, u32, u32)> {
         Some(slice)
     }
 
+    fn skip_value(buf: &[u8], i: &mut usize) -> bool {
+        if *i >= buf.len() {
+            return false;
+        }
+        match buf[*i] {
+            b'i' => {
+                *i += 1;
+                while *i < buf.len() && buf[*i] != b'e' {
+                    *i += 1;
+                }
+                if *i >= buf.len() {
+                    return false;
+                }
+                *i += 1;
+                true
+            }
+            b'l' => {
+                *i += 1;
+                while *i < buf.len() && buf[*i] != b'e' {
+                    if !skip_value(buf, i) {
+                        return false;
+                    }
+                }
+                if *i >= buf.len() {
+                    return false;
+                }
+                *i += 1;
+                true
+            }
+            b'd' => {
+                *i += 1;
+                while *i < buf.len() && buf[*i] != b'e' {
+                    if read_bytes(buf, i).is_none() || !skip_value(buf, i) {
+                        return false;
+                    }
+                }
+                if *i >= buf.len() {
+                    return false;
+                }
+                *i += 1;
+                true
+            }
+            b'0'..=b'9' => read_bytes(buf, i).is_some(),
+            _ => false,
+        }
+    }
+
     let mut out = HashMap::new();
     let needle = b"5:filesd";
     let Some(pos) = data.windows(needle.len()).position(|w| w == needle) else {
@@ -962,20 +1194,46 @@ fn parse_bencode_scrape(data: &[u8]) -> HashMap<String, (u32, u32, u32)> {
         }
         i += 1;
         let (mut complete, mut downloaded, mut incomplete) = (0u32, 0u32, 0u32);
+        let mut ok_entry = true;
         while i < data.len() && data[i] != b'e' {
             let Some(key) = read_bytes(data, &mut i) else {
                 return out;
             };
-            let val = read_uint(data, &mut i);
-            match (key, val) {
-                (b"complete", Some(v)) => complete = v,
-                (b"downloaded", Some(v)) => downloaded = v,
-                (b"incomplete", Some(v)) => incomplete = v,
+            match key {
+                b"complete" => {
+                    if let Some(v) = read_uint(data, &mut i) {
+                        complete = v;
+                    } else if !skip_value(data, &mut i) {
+                        ok_entry = false;
+                        break;
+                    }
+                }
+                b"downloaded" => {
+                    if let Some(v) = read_uint(data, &mut i) {
+                        downloaded = v;
+                    } else if !skip_value(data, &mut i) {
+                        ok_entry = false;
+                        break;
+                    }
+                }
+                b"incomplete" => {
+                    if let Some(v) = read_uint(data, &mut i) {
+                        incomplete = v;
+                    } else if !skip_value(data, &mut i) {
+                        ok_entry = false;
+                        break;
+                    }
+                }
                 _ => {
-                    // skip unknown string or nested value conservatively by aborting this record
-                    break;
+                    if !skip_value(data, &mut i) {
+                        ok_entry = false;
+                        break;
+                    }
                 }
             }
+        }
+        if !ok_entry {
+            break;
         }
         if i < data.len() && data[i] == b'e' {
             i += 1;
@@ -1069,7 +1327,8 @@ async fn search_archive_page(
     query: &str,
     category: &str,
     start: usize,
-) -> Result<(Vec<DiscoverItem>, usize), String> {
+    safe_search: bool,
+) -> Result<(Vec<DiscoverItem>, usize, usize), String> {
     let q: String = query
         .trim()
         .chars()
@@ -1081,9 +1340,13 @@ async fn search_archive_page(
             }
         })
         .collect();
-    let tokens: Vec<&str> = q.split_whitespace().filter(|t| !t.is_empty()).collect();
+    let tokens: Vec<String> = q
+        .split_whitespace()
+        .map(escape_lucene_token)
+        .filter(|t| !t.is_empty())
+        .collect();
     if tokens.is_empty() {
-        return Ok((Vec::new(), 0));
+        return Ok((Vec::new(), 0, 0));
     }
     let t_clause = tokens
         .iter()
@@ -1099,6 +1362,7 @@ async fn search_archive_page(
     let collection_clause = match category {
         "LLMs & AI" => "AND (mediatype:data OR collection:opensource_software OR mediatype:software)",
         "Datasets" => "AND (mediatype:data OR collection:opensource)",
+        "Courses" => "AND (mediatype:movies OR mediatype:audio OR collection:opensource)",
         "Books" => "AND (mediatype:texts OR collection:gutenberg OR collection:opensource)",
         "Open Movies" => "AND (collection:opensource_movies OR mediatype:movies)",
         "Audio" => "AND (collection:opensource_audio OR mediatype:audio)",
@@ -1112,7 +1376,7 @@ async fn search_archive_page(
         format!("(({t_clause}) OR ({s_clause})) {collection_clause} AND -mediatype:(web collection) AND format:\"Archive BitTorrent\"")
     };
     let url = format!(
-        "https://archive.org/advancedsearch.php?q={}&fl%5B%5D=identifier&fl%5B%5D=title&fl%5B%5D=description&fl%5B%5D=downloads&fl%5B%5D=item_size&fl%5B%5D=mediatype&fl%5B%5D=creator&fl%5B%5D=year&rows={ARCHIVE_PAGE_SIZE}&start={start}&sort%5B%5D=downloads+desc&output=json",
+        "https://archive.org/advancedsearch.php?q={}&fl%5B%5D=identifier&fl%5B%5D=title&fl%5B%5D=description&fl%5B%5D=subject&fl%5B%5D=collection&fl%5B%5D=downloads&fl%5B%5D=item_size&fl%5B%5D=mediatype&fl%5B%5D=creator&fl%5B%5D=year&rows={ARCHIVE_PAGE_SIZE}&start={start}&sort%5B%5D=downloads+desc&output=json",
         url_encode(&full_q),
     );
     let client = http_client()?;
@@ -1137,6 +1401,7 @@ async fn search_archive_page(
         .unwrap_or_default();
     let q_lc = q.to_ascii_lowercase();
     let mut out = Vec::with_capacity(docs.len());
+    let mut filtered_adult = 0usize;
     for d in docs {
         let id = d
             .get("identifier")
@@ -1155,11 +1420,18 @@ async fn search_archive_page(
                 t
             }
         };
-        let raw_desc = strip_html(&json_str_or_first(d.get("description")));
-        let full_desc = if raw_desc.is_empty() {
+        let subjects = json_str_or_joined(d.get("subject"));
+        let collections = json_str_or_joined(d.get("collection"));
+        let raw_desc_joined = json_str_or_first(d.get("description"));
+        if safe_search && is_explicit_content(&title, &raw_desc_joined, &subjects, &collections) {
+            filtered_adult += 1;
+            continue;
+        }
+        let clean_desc = clean_description_text(&raw_desc_joined);
+        let full_desc = if clean_desc.is_empty() {
             "Archive.org public-license item with built-in HTTP web-seeds.".to_string()
         } else {
-            raw_desc
+            clean_desc
         };
         let subtitle = if full_desc.chars().count() > 110 {
             format!("{}…", full_desc.chars().take(110).collect::<String>())
@@ -1223,12 +1495,12 @@ async fn search_archive_page(
             warnings,
         });
     }
-    Ok((out, total))
+    Ok((out, total, filtered_adult))
 }
 
 /// Full zero-cap search combining Academic Torrents (full local index + live BEP-15 UDP scrape)
 /// and Internet Archive (`rows=100`, paginatable via `load_more_archive`).
-pub async fn search_all(query: &str, category: &str) -> Result<SearchBatch, String> {
+pub async fn search_all(query: &str, category: &str, safe_search: bool) -> Result<SearchBatch, String> {
     let q = query.trim().to_string();
     if q.is_empty() {
         return Ok(SearchBatch {
@@ -1237,6 +1509,8 @@ pub async fn search_all(query: &str, category: &str) -> Result<SearchBatch, Stri
             archive_total: 0,
             archive_loaded: 0,
             detected_intent: QueryIntent::General,
+            filtered_adult: 0,
+            archive_error: None,
         });
     }
     let detected_intent = classify_query_intent(&q, category);
@@ -1248,7 +1522,7 @@ pub async fn search_all(query: &str, category: &str) -> Result<SearchBatch, Stri
 
     let (academic_all, archive_res) = tokio::join!(
         load_academic_index(),
-        search_archive_page(&q, category, 0),
+        search_archive_page(&q, category, 0, safe_search),
     );
 
     // Match ALL Academic Torrents entries (ZERO cap!).
@@ -1259,10 +1533,14 @@ pub async fn search_all(query: &str, category: &str) -> Result<SearchBatch, Stri
                 "All" => true,
                 "LLMs & AI" => e.display_category == "LLMs & AI",
                 "Datasets" => e.display_category == "Datasets" || e.display_category == "LLMs & AI",
+                "Courses" => e.display_category == "Courses" || e.category.eq_ignore_ascii_case("course"),
                 "Books" => e.display_category == "Books" || e.category.eq_ignore_ascii_case("paper"),
                 _ => false,
             };
             if !cat_ok {
+                return false;
+            }
+            if safe_search && is_explicit_content(&e.title, &e.description, "", "") {
                 return false;
             }
             tokens
@@ -1352,12 +1630,12 @@ pub async fn search_all(query: &str, category: &str) -> Result<SearchBatch, Stri
         });
     }
 
-    let (archive_items, archive_total, archive_loaded) = match archive_res {
-        Ok((list, total)) => {
-            let n = list.len();
-            (list, total, n)
+    let (archive_items, archive_total, archive_loaded, filtered_adult, archive_error) = match archive_res {
+        Ok((list, total, filtered)) => {
+            let raw_consumed = list.len() + filtered;
+            (list, total, raw_consumed, filtered, None)
         }
-        Err(_) => (Vec::new(), 0, 0),
+        Err(e) => (Vec::new(), 0, 0, 0, Some(e)),
     };
     for it in archive_items {
         if seen.insert(it.id.clone()) {
@@ -1373,6 +1651,8 @@ pub async fn search_all(query: &str, category: &str) -> Result<SearchBatch, Stri
         archive_total,
         archive_loaded,
         detected_intent,
+        filtered_adult,
+        archive_error,
     })
 }
 
@@ -1381,8 +1661,9 @@ pub async fn load_more_archive(
     query: &str,
     category: &str,
     start: usize,
-) -> Result<(Vec<DiscoverItem>, usize), String> {
-    search_archive_page(query, category, start).await
+    safe_search: bool,
+) -> Result<(Vec<DiscoverItem>, usize, usize), String> {
+    search_archive_page(query, category, start, safe_search).await
 }
 
 pub async fn fetch_torrent_bytes(url: &str) -> Result<Vec<u8>, String> {
@@ -1496,5 +1777,40 @@ mod tests {
         assert!(tags.contains(&"GGUF".to_string()));
         assert!(tags.contains(&"Q4_K_M".to_string()));
         assert!(tags.contains(&"SHA-256".to_string()));
+    }
+
+    #[test]
+    fn filters_nsfw_promo_spam_and_enforces_word_boundaries() {
+        assert!(is_explicit_content("The Complete Pornhub Saga", "", "", ""));
+        assert!(is_explicit_content("Random Clip", "adult content", "nsfw", ""));
+        assert!(!is_explicit_content("Stanford CS229 Machine Learning", "Lecture notes", "courses", "opensource"));
+
+        let cleaned = clean_description_text(
+            "Go to http://hellofresh.com/casket50 and use code casket50 for 50% off, your first box ships free! Great open lecture series on databases.",
+        );
+        assert!(!cleaned.to_ascii_lowercase().contains("hellofresh"));
+        assert!(cleaned.contains("databases"));
+
+        // Word-boundary false positives must be gone!
+        assert!(!is_llm_or_ai("robert smith biography", "floral history"));
+        assert_eq!(classify_query_intent("facebook episode 1", "All"), QueryIntent::General);
+        assert!(extract_format_tags("Episode 1 Floral History", "Robert tells a story").is_empty());
+
+        // Unknown bencode keys should not break subsequent entries
+        let h1 = hex_to_20("7889415f46de4b38cca4b662e4200acf7f07c79b").unwrap();
+        let h2 = hex_to_20("1111111111111111111111111111111111111111").unwrap();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"d5:filesd20:");
+        raw.extend_from_slice(&h1);
+        raw.extend_from_slice(b"d8:completei9e5:extra3:fooe20:");
+        raw.extend_from_slice(&h2);
+        raw.extend_from_slice(b"d8:completei4e10:incompletei1eee");
+        raw.extend_from_slice(b"e");
+        let parsed = parse_bencode_scrape(&raw);
+        assert_eq!(parsed.get("7889415f46de4b38cca4b662e4200acf7f07c79b").map(|x| x.0), Some(9));
+        assert_eq!(parsed.get("1111111111111111111111111111111111111111").map(|x| x.0), Some(4));
+
+        assert_eq!(escape_lucene_token("AND"), "\"AND\"");
+        assert_eq!(escape_lucene_token("-linux"), "linux");
     }
 }

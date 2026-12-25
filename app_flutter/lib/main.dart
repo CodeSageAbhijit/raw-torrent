@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'engine_bridge.dart';
@@ -15,6 +16,12 @@ import 'music/settings_page.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
+  FlutterError.onError = (details) {
+    FlutterError.presentError(details);
+  };
+  PlatformDispatcher.instance.onError = (error, stack) {
+    return true;
+  };
   runApp(const RawTorrentMusicApp());
 }
 
@@ -48,10 +55,14 @@ class _RawTorrentMusicAppState extends State<RawTorrentMusicApp> {
   bool _showAdd = false;
   bool _showMovie = false;
   bool _uiOff = false;
+  bool _isPolling = false;
+  bool _checkingUpdate = false;
+  int? _uoffConfirmId;
   SessionModel? _moreTarget;
   SessionModel? _deleteTarget;
+  final Map<int, DateTime> _stallSnoozedUntil = {};
 
-  String _version = '0.2.1';
+  String _version = '0.2.2';
   String _downloadPath = '';
   double _ramGiB = 6.0;
   UpdateInfo? _availableUpdate;
@@ -84,7 +95,7 @@ class _RawTorrentMusicAppState extends State<RawTorrentMusicApp> {
       if (mounted) {
         setState(() {
           _engineReady = ok;
-          _version = (info['version'] as String?) ?? '0.2.1';
+          _version = (info['version'] as String?) ?? '0.2.2';
           _downloadPath = (info['downloadPath'] as String?) ?? '';
           _ramGiB = (info['ramGiB'] as num?)?.toDouble() ?? 6.0;
           final err = (info['error'] as String?) ?? '';
@@ -111,13 +122,23 @@ class _RawTorrentMusicAppState extends State<RawTorrentMusicApp> {
     _pollTimer = Timer.periodic(Duration(milliseconds: _uiOff ? 1000 : 520), (_) => _poll());
   }
 
-  Future<void> _checkForUpdate() async {
+  Future<void> _checkForUpdate({bool manual = false}) async {
+    if (_checkingUpdate) return;
+    if (mounted && manual) setState(() => _checkingUpdate = true);
     try {
       final info = await AppUpdater.checkForUpdate();
-      if (mounted && info != null) {
+      if (!mounted) return;
+      if (info != null) {
         setState(() => _availableUpdate = info);
+        if (manual) _toast('Update ${info.version} available');
+      } else if (manual) {
+        _toast('You are on the latest version (v$_version)');
       }
-    } catch (_) {}
+    } catch (_) {
+      if (mounted && manual) _toast('Could not check for updates', error: true);
+    } finally {
+      if (mounted && manual) setState(() => _checkingUpdate = false);
+    }
   }
 
   Future<void> _installUpdate() async {
@@ -138,12 +159,22 @@ class _RawTorrentMusicAppState extends State<RawTorrentMusicApp> {
   }
 
   Future<void> _poll() async {
-    if (!_engineReady) return;
+    if (!_engineReady || _isPolling) return;
+    _isPolling = true;
     try {
       final next = await EngineBridge.snapshot();
       if (!mounted) return;
+      final liveIds = next.sessions.map((s) => s.id).toSet();
+      _pendingFilePickIds.removeWhere((id) => !liveIds.contains(id));
+      _stallSnoozedUntil.removeWhere((id, until) => !liveIds.contains(id) || until.isBefore(DateTime.now()));
+      if (_uoffConfirmId != null && !liveIds.contains(_uoffConfirmId)) {
+        _uoffConfirmId = null;
+      }
       setState(() {
         _snapshot = next;
+        if (_expandedId != null && !liveIds.contains(_expandedId)) {
+          _expandedId = null;
+        }
         if (!_uiOff) {
           if (next.totalDownloadMbps > _peakMbps) _peakMbps = next.totalDownloadMbps;
           _speedHistory.add(next.totalDownloadMbps);
@@ -155,7 +186,7 @@ class _RawTorrentMusicAppState extends State<RawTorrentMusicApp> {
         final pid = _pendingFilePickIds.first;
         final files = await EngineBridge.files(pid);
         if (files.isNotEmpty) {
-          _pendingFilePickIds.removeAt(0);
+          _pendingFilePickIds.remove(pid);
           if (mounted && files.length > 1) {
             setState(() {
               _expandedInitialMode = 4; // Files tab
@@ -164,7 +195,10 @@ class _RawTorrentMusicAppState extends State<RawTorrentMusicApp> {
           }
         }
       }
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      _isPolling = false;
+    }
   }
 
   void _sfx(String kind) {
@@ -200,27 +234,46 @@ class _RawTorrentMusicAppState extends State<RawTorrentMusicApp> {
       _toast('Please paste a valid magnet link', error: true);
       return;
     }
-    final (id, err) = await EngineBridge.addMagnet(t);
-    if (id >= 0) {
-      _linkCtrl.clear();
-      _pendingFilePickIds.add(id);
-      _toast('Added to Downloads');
-      await _poll();
-    } else {
-      _toast(err.isNotEmpty ? err : 'Could not add link', error: true);
+    try {
+      final (id, err) = await EngineBridge.addMagnet(t);
+      if (id >= 0) {
+        _sfx('add');
+        _linkCtrl.clear();
+        _pendingFilePickIds.add(id);
+        _toast('Added to Downloads');
+        await _poll();
+      } else {
+        _toast(err.isNotEmpty ? err : 'Could not add link', error: true);
+      }
+    } catch (e) {
+      _toast('Could not add link: $e', error: true);
     }
   }
 
   Future<void> _pickFile() async {
-    final (cancelled, id, err) = await EngineBridge.pickTorrent();
-    if (cancelled) return;
-    if (id >= 0) {
-      _pendingFilePickIds.add(id);
-      _toast('Added to Downloads');
-      await _poll();
-    } else {
-      _toast(err.isNotEmpty ? err : 'Could not read file', error: true);
+    try {
+      final (cancelled, id, err) = await EngineBridge.pickTorrent();
+      if (cancelled) return;
+      if (id >= 0) {
+        _sfx('add');
+        _pendingFilePickIds.add(id);
+        _toast('Added to Downloads');
+        await _poll();
+      } else {
+        _toast(err.isNotEmpty ? err : 'Could not read file', error: true);
+      }
+    } catch (e) {
+      _toast('Could not open picker: $e', error: true);
     }
+  }
+
+  void _applySystemOverlay(bool isDark) {
+    SystemChrome.setSystemUIOverlayStyle(SystemUiOverlayStyle(
+      statusBarColor: const Color(0x00000000),
+      statusBarIconBrightness: isDark ? Brightness.light : Brightness.dark,
+      systemNavigationBarColor: const Color(0x00000000),
+      systemNavigationBarIconBrightness: isDark ? Brightness.light : Brightness.dark,
+    ));
   }
 
   Future<void> _openAdd() async {
@@ -259,26 +312,49 @@ class _RawTorrentMusicAppState extends State<RawTorrentMusicApp> {
       _ => sysDark,
     };
     final p = isDark ? MusicPalette.dark : MusicPalette.light;
+    WidgetsBinding.instance.addPostFrameCallback((_) => _applySystemOverlay(isDark));
 
-    SystemChrome.setSystemUIOverlayStyle(SystemUiOverlayStyle(
-      statusBarColor: const Color(0x00000000),
-      statusBarIconBrightness: isDark ? Brightness.light : Brightness.dark,
-      systemNavigationBarColor: const Color(0x00000000),
-      systemNavigationBarIconBrightness: isDark ? Brightness.light : Brightness.dark,
-    ));
+    final hasOverlay = _deleteTarget != null ||
+        _moreTarget != null ||
+        _showAdd ||
+        _showMovie ||
+        _expandedId != null ||
+        _uiOff;
 
-    return MusicTheme(
-      palette: p,
-      child: WidgetsApp(
-        color: p.accent,
-        title: 'RawTorrent',
-        debugShowCheckedModeBanner: false,
-        textStyle: musicStyle(color: p.text, size: 15),
-        pageRouteBuilder: <T>(settings, builder) => PageRouteBuilder<T>(
-          settings: settings,
-          pageBuilder: (ctx, _, _) => builder(ctx),
+    return PopScope(
+      canPop: !hasOverlay,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        if (_deleteTarget != null) {
+          setState(() => _deleteTarget = null);
+        } else if (_moreTarget != null) {
+          setState(() => _moreTarget = null);
+        } else if (_showAdd) {
+          setState(() => _showAdd = false);
+        } else if (_showMovie) {
+          setState(() => _showMovie = false);
+        } else if (_expandedId != null) {
+          setState(() {
+            _expandedId = null;
+            _expandedInitialMode = 0;
+          });
+        } else if (_uiOff) {
+          _exitUiOff();
+        }
+      },
+      child: MusicTheme(
+        palette: p,
+        child: WidgetsApp(
+          color: p.accent,
+          title: 'RawTorrent',
+          debugShowCheckedModeBanner: false,
+          textStyle: musicStyle(color: p.text, size: 15),
+          pageRouteBuilder: <T>(settings, builder) => PageRouteBuilder<T>(
+            settings: settings,
+            pageBuilder: (ctx, _, _) => builder(ctx),
+          ),
+          home: _uiOff ? _buildUiOffScreen() : _buildHome(p, isDark),
         ),
-        home: _uiOff ? _buildUiOffScreen() : _buildHome(p, isDark),
       ),
     );
   }
@@ -372,6 +448,8 @@ class _RawTorrentMusicAppState extends State<RawTorrentMusicApp> {
                       _save(next);
                     },
                     onEnterUiOff: _enterUiOff,
+                    onCheckUpdate: () => _checkForUpdate(manual: true),
+                    checkingUpdate: _checkingUpdate,
                   ),
                 _ => HomePage(
                     key: const ValueKey('home'),
@@ -456,20 +534,29 @@ class _RawTorrentMusicAppState extends State<RawTorrentMusicApp> {
                 }),
                 onTogglePause: () async {
                   _sfx('click');
-                  if (expanded.isPaused) {
-                    await EngineBridge.resume(expanded.id);
-                  } else {
-                    await EngineBridge.pause(expanded.id);
+                  try {
+                    final ok = expanded.isPaused
+                        ? await EngineBridge.resume(expanded.id)
+                        : await EngineBridge.pause(expanded.id);
+                    if (!ok) _toast('Action failed', error: true);
+                  } catch (e) {
+                    _toast('Action failed: $e', error: true);
                   }
                   await _poll();
                 },
                 onExport: () async {
                   setState(() => _exportingIds.add(expanded.id));
-                  final (ok, msg) = await EngineBridge.exportFile(expanded.name);
-                  if (!mounted) return;
-                  setState(() => _exportingIds.remove(expanded.id));
-                  _toast(msg, error: !ok);
+                  try {
+                    final (ok, msg) = await EngineBridge.exportFile(expanded.name);
+                    if (!mounted) return;
+                    _toast(msg, error: !ok);
+                  } catch (e) {
+                    if (mounted) _toast('Export failed: $e', error: true);
+                  } finally {
+                    if (mounted) setState(() => _exportingIds.remove(expanded.id));
+                  }
                 },
+                onToast: (msg) => _toast(msg),
                 onAskRemove: () => setState(() => _deleteTarget = expanded),
               ),
             ),
@@ -495,7 +582,7 @@ class _RawTorrentMusicAppState extends State<RawTorrentMusicApp> {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text(
-                              'Update ${_availableUpdate!.version} available · SHA-256 verified',
+                              'Update ${_availableUpdate!.version} available · Verified on install',
                               style: musicStyle(color: p.text, size: 12.5, weight: FontWeight.w700),
                             ),
                             if (_updateError != null)
@@ -746,12 +833,18 @@ class _RawTorrentMusicAppState extends State<RawTorrentMusicApp> {
                           expand: true,
                           onTap: () async {
                             _sfx('toggle');
-                            setState(() {
-                              _deleteTarget = null;
-                              if (_expandedId == t.id) _expandedId = null;
-                            });
-                            await EngineBridge.remove(t.id, deleteFiles: true);
-                            _toast('Deleted torrent & files');
+                            setState(() => _deleteTarget = null);
+                            try {
+                              final ok = await EngineBridge.remove(t.id, deleteFiles: true);
+                              if (ok) {
+                                if (mounted && _expandedId == t.id) setState(() => _expandedId = null);
+                                _toast('Deleted torrent & files');
+                              } else {
+                                _toast('Could not delete torrent', error: true);
+                              }
+                            } catch (e) {
+                              _toast('Delete failed: $e', error: true);
+                            }
                             await _poll();
                           },
                         ),
@@ -763,12 +856,18 @@ class _RawTorrentMusicAppState extends State<RawTorrentMusicApp> {
                           expand: true,
                           onTap: () async {
                             _sfx('toggle');
-                            setState(() {
-                              _deleteTarget = null;
-                              if (_expandedId == t.id) _expandedId = null;
-                            });
-                            await EngineBridge.remove(t.id, deleteFiles: false);
-                            _toast('Removed from app (files kept)');
+                            setState(() => _deleteTarget = null);
+                            try {
+                              final ok = await EngineBridge.remove(t.id, deleteFiles: false);
+                              if (ok) {
+                                if (mounted && _expandedId == t.id) setState(() => _expandedId = null);
+                                _toast('Removed from app (files kept)');
+                              } else {
+                                _toast('Could not remove torrent', error: true);
+                              }
+                            } catch (e) {
+                              _toast('Remove failed: $e', error: true);
+                            }
                             await _poll();
                           },
                         ),
@@ -825,12 +924,26 @@ class _RawTorrentMusicAppState extends State<RawTorrentMusicApp> {
                         itemBuilder: (_, i) {
                           final s = active[i];
                           final frac = (s.progressPct / 100.0).clamp(0.0, 1.0);
+                          final snoozed = _stallSnoozedUntil[s.id]?.isAfter(DateTime.now()) ?? false;
+                          final warn = (snoozed || s.isPaused)
+                              ? null
+                              : stallWarningInfo(
+                                  stallStatus: s.stallStatus,
+                                  stallSecs: s.stallSecs,
+                                  liveSeeders: s.liveSeeders,
+                                  errorMessage: s.errorMessage,
+                                );
+                          final confirm = _uoffConfirmId == s.id;
                           return Container(
                             padding: const EdgeInsets.all(14),
                             decoration: BoxDecoration(
                               color: const Color(0xFF111113),
                               borderRadius: BorderRadius.circular(14),
-                              border: Border.all(color: const Color(0xFF262629)),
+                              border: Border.all(
+                                color: warn != null
+                                    ? (warn.$2 ? const Color(0xFFFA2D48) : const Color(0xFFFF9F0A))
+                                    : const Color(0xFF262629),
+                              ),
                             ),
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
@@ -866,52 +979,136 @@ class _RawTorrentMusicAppState extends State<RawTorrentMusicApp> {
                                     ),
                                   ),
                                 ),
+                                if (warn != null) ...[
+                                  const SizedBox(height: 8),
+                                  Row(
+                                    children: [
+                                      Expanded(
+                                        child: Text(
+                                          '⚠ ${warn.$1}',
+                                          style: musicStyle(
+                                            color: warn.$2 ? const Color(0xFFFF6961) : const Color(0xFFFFD60A),
+                                            size: 11.5,
+                                            weight: FontWeight.w600,
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      GestureDetector(
+                                        onTap: () => setState(() {
+                                          _stallSnoozedUntil[s.id] = DateTime.now().add(const Duration(minutes: 2));
+                                        }),
+                                        child: Text(
+                                          'Keep Waiting',
+                                          style: musicStyle(color: const Color(0xFFFFFFFF), size: 11, weight: FontWeight.w800),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ],
                                 const SizedBox(height: 8),
                                 Text(
-                                  '${s.downloadMbps.toStringAsFixed(1)} MB/s · ${fmtElapsed(s.elapsedSecs)} elapsed · ${fmtEta(s.etaSecs, finished: false, paused: s.isPaused)}',
+                                  '${s.downloadMbps.toStringAsFixed(1)} MB/s · ${fmtElapsed(s.elapsedSecs)} elapsed · ${fmtEtaWithStall(s.etaSecs, finished: false, paused: s.isPaused, stallStatus: s.stallStatus, stallSecs: s.stallSecs)}',
                                   style: musicStyle(color: const Color(0xFFA1A1A6), size: 12, tabular: true),
                                 ),
                                 const SizedBox(height: 10),
-                                Row(
-                                  children: [
-                                    Expanded(
-                                      child: AppleButton(
-                                        label: s.isPaused ? 'Resume' : 'Pause',
-                                        color: const Color(0xFF242426),
-                                        expand: true,
-                                        onTap: () async {
-                                          _sfx('toggle');
-                                          if (s.isPaused) {
-                                            await EngineBridge.resume(s.id);
-                                          } else {
-                                            await EngineBridge.pause(s.id);
-                                          }
-                                          await _poll();
-                                        },
+                                if (confirm)
+                                  Row(
+                                    children: [
+                                      Expanded(
+                                        child: AppleButton(
+                                          label: 'Keep',
+                                          color: const Color(0xFF242426),
+                                          expand: true,
+                                          onTap: () => setState(() => _uoffConfirmId = null),
+                                        ),
                                       ),
-                                    ),
-                                    const SizedBox(width: 8),
-                                    Expanded(
-                                      child: AppleButton(
-                                        label: 'Cancel',
-                                        color: const Color(0x33FA2D48),
-                                        textColor: const Color(0xFFFA2D48),
-                                        expand: true,
-                                        onTap: () async {
-                                          _sfx('toggle');
-                                          await EngineBridge.remove(s.id, deleteFiles: true);
-                                          await _poll();
-                                        },
+                                      const SizedBox(width: 6),
+                                      Expanded(
+                                        child: AppleButton(
+                                          label: 'Remove',
+                                          color: const Color(0xFF3A3A3C),
+                                          expand: true,
+                                          onTap: () async {
+                                            _sfx('toggle');
+                                            setState(() => _uoffConfirmId = null);
+                                            final ok = await EngineBridge.remove(s.id, deleteFiles: false);
+                                            _toast(ok ? 'Removed (files kept)' : 'Remove failed', error: !ok);
+                                            await _poll();
+                                          },
+                                        ),
                                       ),
-                                    ),
-                                  ],
-                                ),
+                                      const SizedBox(width: 6),
+                                      Expanded(
+                                        child: AppleButton(
+                                          label: 'Delete',
+                                          color: const Color(0xFFFA2D48),
+                                          expand: true,
+                                          onTap: () async {
+                                            _sfx('toggle');
+                                            setState(() => _uoffConfirmId = null);
+                                            final ok = await EngineBridge.remove(s.id, deleteFiles: true);
+                                            _toast(ok ? 'Deleted torrent & files' : 'Delete failed', error: !ok);
+                                            await _poll();
+                                          },
+                                        ),
+                                      ),
+                                    ],
+                                  )
+                                else
+                                  Row(
+                                    children: [
+                                      Expanded(
+                                        child: AppleButton(
+                                          label: s.isPaused ? 'Resume' : 'Pause',
+                                          color: const Color(0xFF242426),
+                                          expand: true,
+                                          onTap: () async {
+                                            _sfx('toggle');
+                                            try {
+                                              final ok = s.isPaused
+                                                  ? await EngineBridge.resume(s.id)
+                                                  : await EngineBridge.pause(s.id);
+                                              if (!ok) _toast('Action failed', error: true);
+                                            } catch (e) {
+                                              _toast('Action failed: $e', error: true);
+                                            }
+                                            await _poll();
+                                          },
+                                        ),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      Expanded(
+                                        child: AppleButton(
+                                          label: 'Remove / Delete',
+                                          color: const Color(0x33FA2D48),
+                                          textColor: const Color(0xFFFA2D48),
+                                          expand: true,
+                                          onTap: () => setState(() => _uoffConfirmId = s.id),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
                               ],
                             ),
                           );
                         },
                       ),
               ),
+              if (_toastMsg != null) ...[
+                const SizedBox(height: 10),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: _toastErr ? const Color(0xFFFA2D48) : const Color(0xFF242426),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    _toastMsg!,
+                    style: musicStyle(color: const Color(0xFFFFFFFF), size: 12.5, weight: FontWeight.w700),
+                  ),
+                ),
+              ],
               const SizedBox(height: 14),
               AppleButton(
                 label: 'Back to Normal Mode',

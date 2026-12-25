@@ -7,7 +7,7 @@ use crate::persistence::TrackerHealth;
 use std::collections::{HashMap, HashSet};
 use url::Url;
 
-const ALLOWED_SCHEMES: &[&str] = &["udp", "http", "https", "ws", "wss"];
+const ALLOWED_SCHEMES: &[&str] = &["udp", "http", "https"];
 
 /// Default fast public trackers (UDP-first for lowest announce latency).
 pub fn curated_default_trackers() -> Vec<String> {
@@ -43,7 +43,7 @@ pub fn dedupe_and_normalize_trackers(inputs: impl IntoIterator<Item = String>) -
         if !ALLOWED_SCHEMES.contains(&parsed.scheme()) {
             continue;
         }
-        let key = trimmed.to_ascii_lowercase();
+        let key = trimmed.trim_end_matches('/').to_ascii_lowercase();
         if seen.insert(key) {
             out.push(trimmed.to_string());
         }
@@ -56,14 +56,15 @@ pub fn rank_trackers(candidates: Vec<String>, health: &[TrackerHealth]) -> Vec<S
     let deduped = dedupe_and_normalize_trackers(candidates);
     let map: HashMap<String, &TrackerHealth> = health
         .iter()
-        .map(|h| (h.url.to_ascii_lowercase(), h))
+        .map(|h| (h.url.trim().trim_end_matches('/').to_ascii_lowercase(), h))
         .collect();
 
     let mut scored: Vec<(f64, String)> = deduped
         .into_iter()
         .map(|url| {
-            let mut score = if url.starts_with("udp://") { 20.0 } else { 5.0 };
-            if let Some(h) = map.get(&url.to_ascii_lowercase()) {
+            let lower = url.trim().trim_end_matches('/').to_ascii_lowercase();
+            let mut score = if lower.starts_with("udp://") { 20.0 } else { 5.0 };
+            if let Some(h) = map.get(&lower) {
                 let total = (h.success_count + h.fail_count) as f64;
                 if total > 0.0 {
                     let reliability = h.success_count as f64 / total;
