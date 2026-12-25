@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -7,208 +9,766 @@ import '../engine_bridge.dart';
 import 'apple_components.dart';
 import 'apple_theme.dart';
 
+enum HealthStatus { healthy, webSeed, lowPeers, dead, unknown }
+
+extension HealthStatusX on HealthStatus {
+  String get label => switch (this) {
+        HealthStatus.healthy => 'Healthy',
+        HealthStatus.webSeed => 'Web-Seed',
+        HealthStatus.lowPeers => 'Low Peers',
+        HealthStatus.dead => 'Dead',
+        HealthStatus.unknown => 'Unverified',
+      };
+
+  double get gate => switch (this) {
+        HealthStatus.healthy => 1.00,
+        HealthStatus.webSeed => 0.94,
+        HealthStatus.unknown => 0.72,
+        HealthStatus.lowPeers => 0.62,
+        HealthStatus.dead => 0.08,
+      };
+
+  Color get color => switch (this) {
+        HealthStatus.healthy => const Color(0xFF30D158),
+        HealthStatus.webSeed => const Color(0xFF0A84FF),
+        HealthStatus.lowPeers => const Color(0xFFFF9F0A),
+        HealthStatus.dead => const Color(0xFFFF453A),
+        HealthStatus.unknown => const Color(0xFF8E8E93),
+      };
+}
+
+enum SortMode { bestMatch, mostSeeders, largestSize, smallestSize, mostDownloaded }
+
+extension SortModeX on SortMode {
+  String get label => switch (this) {
+        SortMode.bestMatch => 'Best Match',
+        SortMode.mostSeeders => 'Most Seeders',
+        SortMode.largestSize => 'Largest',
+        SortMode.smallestSize => 'Smallest',
+        SortMode.mostDownloaded => 'Most Popular',
+      };
+}
+
 class DiscoverItem {
   final String id;
   final String title;
   final String subtitle;
+  final String fullDescription;
   final String category;
   final String? torrentUrl;
-  final String? magnetUri;
   final String? infoHash;
+  final String? thumbnailUrl;
+  final String creator;
+  final String year;
   final int seeders;
   final int leechers;
+  final HealthStatus health;
+  final int sizeBytes;
   final String sizeLabel;
   final int downloads;
+  final int score;
   final String source;
 
   const DiscoverItem({
     required this.id,
     required this.title,
     required this.subtitle,
+    this.fullDescription = '',
     required this.category,
     this.torrentUrl,
-    this.magnetUri,
     this.infoHash,
+    this.thumbnailUrl,
+    this.creator = '',
+    this.year = '',
     this.seeders = 0,
     this.leechers = 0,
+    this.health = HealthStatus.unknown,
+    this.sizeBytes = 0,
     this.sizeLabel = '',
     this.downloads = 0,
+    this.score = 50,
     this.source = '',
   });
 }
 
-/// Curated legal open-source & public-domain catalog (instant offline/fallback browsing).
+class SearchBatch {
+  final List<DiscoverItem> items;
+  final int academicMatches;
+  final int archiveTotal;
+  final int archiveLoaded;
+  const SearchBatch({
+    required this.items,
+    required this.academicMatches,
+    required this.archiveTotal,
+    required this.archiveLoaded,
+  });
+}
+
+class _AcademicEntry {
+  final String title;
+  final String category;
+  final String displayCategory;
+  final String infoHash;
+  final String description;
+  final int sizeBytes;
+  final String titleLc;
+  final String descLc;
+
+  const _AcademicEntry({
+    required this.title,
+    required this.category,
+    required this.displayCategory,
+    required this.infoHash,
+    required this.description,
+    required this.sizeBytes,
+    required this.titleLc,
+    required this.descLc,
+  });
+}
+
 const _curatedCatalog = <DiscoverItem>[
+  DiscoverItem(
+    id: 'ubuntu-24.04.2-desktop-amd64.iso',
+    title: 'Ubuntu 24.04.2 LTS Desktop',
+    subtitle: 'Official Canonical Linux ISO (amd64) · High-speed swarm',
+    fullDescription: 'Official Ubuntu 24.04.2 LTS Desktop 64-bit ISO hosted directly by Canonical.',
+    category: 'Linux ISOs',
+    torrentUrl: 'https://releases.ubuntu.com/24.04.2/ubuntu-24.04.2-desktop-amd64.iso.torrent',
+    creator: 'Canonical',
+    year: '2025',
+    health: HealthStatus.webSeed,
+    sizeBytes: 6335076352,
+    sizeLabel: '5.9 GB',
+    score: 96,
+    source: 'Official',
+  ),
+  DiscoverItem(
+    id: 'debian-12.9.0-amd64-netinst.iso',
+    title: 'Debian 12.9 Netinst',
+    subtitle: 'Official Debian stable Linux installer (amd64)',
+    fullDescription: 'Official minimal network installer for Debian 12.9 Bookworm.',
+    category: 'Linux ISOs',
+    torrentUrl: 'https://cdimage.debian.org/debian-cd/current/amd64/bt-cd/debian-12.9.0-amd64-netinst.iso.torrent',
+    creator: 'Debian Project',
+    year: '2025',
+    health: HealthStatus.webSeed,
+    sizeBytes: 661651456,
+    sizeLabel: '631 MB',
+    score: 95,
+    source: 'Official',
+  ),
   DiscoverItem(
     id: 'BigBuckBunny_328',
     title: 'Big Buck Bunny (Blender)',
     subtitle: 'Open-source animated short film · Creative Commons',
+    fullDescription: 'Blender Foundation open animated film with built-in Archive.org web-seeds.',
     category: 'Open Movies',
     torrentUrl: 'https://archive.org/download/BigBuckBunny_328/BigBuckBunny_328_archive.torrent',
+    thumbnailUrl: 'https://archive.org/services/img/BigBuckBunny_328',
+    creator: 'Blender Foundation',
+    year: '2008',
+    health: HealthStatus.webSeed,
     sizeLabel: 'Archive',
-    source: 'curated',
+    score: 92,
+    source: 'Archive',
   ),
   DiscoverItem(
     id: 'Sintel',
     title: 'Sintel (Blender Open Movie)',
     subtitle: 'Open-source fantasy short · Creative Commons BY 3.0',
+    fullDescription: 'Blender Foundation fantasy short film with built-in Archive.org web-seeds.',
     category: 'Open Movies',
     torrentUrl: 'https://archive.org/download/Sintel/Sintel_archive.torrent',
+    thumbnailUrl: 'https://archive.org/services/img/Sintel',
+    creator: 'Blender Foundation',
+    year: '2010',
+    health: HealthStatus.webSeed,
     sizeLabel: 'Archive',
-    source: 'curated',
+    score: 91,
+    source: 'Archive',
   ),
   DiscoverItem(
     id: 'TearsOfSteel',
     title: 'Tears of Steel (Blender)',
     subtitle: 'Open-source sci-fi short · Creative Commons BY 3.0',
+    fullDescription: 'Live-action & CGI open sci-fi film by Blender Foundation.',
     category: 'Open Movies',
     torrentUrl: 'https://archive.org/download/TearsOfSteel/TearsOfSteel_archive.torrent',
+    thumbnailUrl: 'https://archive.org/services/img/TearsOfSteel',
+    creator: 'Blender Foundation',
+    year: '2012',
+    health: HealthStatus.webSeed,
     sizeLabel: 'Archive',
-    source: 'curated',
+    score: 90,
+    source: 'Archive',
   ),
   DiscoverItem(
     id: 'ElephantsDream',
     title: 'Elephants Dream (Blender)',
-    subtitle: 'First open-source movie · Creative Commons BY',
+    subtitle: 'First open-source animated movie · Creative Commons BY',
+    fullDescription: "The world's first open-source CGI short film by Blender Foundation.",
     category: 'Open Movies',
     torrentUrl: 'https://archive.org/download/ElephantsDream/ElephantsDream_archive.torrent',
+    thumbnailUrl: 'https://archive.org/services/img/ElephantsDream',
+    creator: 'Blender Foundation',
+    year: '2006',
+    health: HealthStatus.webSeed,
     sizeLabel: 'Archive',
-    source: 'curated',
-  ),
-  DiscoverItem(
-    id: 'ubuntu-24.04.2-desktop-amd64.iso',
-    title: 'Ubuntu 24.04.2 LTS Desktop',
-    subtitle: 'Official Canonical Linux ISO (amd64)',
-    category: 'Linux ISOs',
-    torrentUrl: 'https://releases.ubuntu.com/24.04.2/ubuntu-24.04.2-desktop-amd64.iso.torrent',
-    sizeLabel: '5.9 GB',
-    source: 'curated',
-  ),
-  DiscoverItem(
-    id: 'debian-12.9.0-amd64-netinst.iso',
-    title: 'Debian 12.9 Netinst',
-    subtitle: 'Official Debian stable Linux installer',
-    category: 'Linux ISOs',
-    torrentUrl: 'https://cdimage.debian.org/debian-cd/current/amd64/bt-cd/debian-12.9.0-amd64-netinst.iso.torrent',
-    sizeLabel: '631 MB',
-    source: 'curated',
+    score: 88,
+    source: 'Archive',
   ),
 ];
 
 String _fmtBytes(int? bytes) {
   if (bytes == null || bytes <= 0) return '';
-  if (bytes >= 1024 * 1024 * 1024) return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(1)} GB';
-  if (bytes >= 1024 * 1024) return '${(bytes / (1024 * 1024)).toStringAsFixed(0)} MB';
+  const tb = 1024 * 1024 * 1024 * 1024;
+  const gb = 1024 * 1024 * 1024;
+  const mb = 1024 * 1024;
+  if (bytes >= tb) return '${(bytes / tb).toStringAsFixed(2)} TB';
+  if (bytes >= gb) return '${(bytes / gb).toStringAsFixed(1)} GB';
+  if (bytes >= mb) return '${(bytes / mb).toStringAsFixed(0)} MB';
   return '${(bytes / 1024).toStringAsFixed(0)} KB';
 }
 
-/// Multi-source search service. Replace _backendBase with your Vercel domain.
+String _unescapeXml(String s) => s
+    .replaceAll('&amp;', '&')
+    .replaceAll('&lt;', '<')
+    .replaceAll('&gt;', '>')
+    .replaceAll('&quot;', '"')
+    .replaceAll('&apos;', "'")
+    .replaceAll('&#39;', "'");
+
+String _cleanText(String raw) => _unescapeXml(raw.replaceAll(RegExp(r'<[^>]*>'), ' '))
+    .replaceAll(RegExp(r'\s+'), ' ')
+    .trim();
+
+double wilsonLowerBound(int seeders, int leechers) {
+  final n = (seeders + leechers).toDouble();
+  if (n <= 0) return 0.0;
+  const z = 1.645;
+  const z2 = z * z;
+  final p = seeders / n;
+  final denom = 1.0 + z2 / n;
+  final center = p + z2 / (2.0 * n);
+  final margin = z * math.sqrt((p * (1.0 - p) + z2 / (4.0 * n)) / n);
+  return ((center - margin) / denom).clamp(0.0, 1.0);
+}
+
+double relevanceScore(String queryLc, String titleLc, String descLc) {
+  final q = queryLc.trim();
+  if (q.isEmpty) return 0.5;
+  if (titleLc.contains(q)) return 1.0;
+  final tokens = q.split(RegExp(r'\s+')).where((t) => t.isNotEmpty).toList();
+  if (tokens.isEmpty) return 0.5;
+  var titleHits = 0;
+  var allHits = 0;
+  for (final t in tokens) {
+    if (titleLc.contains(t)) titleHits++;
+    if (titleLc.contains(t) || descLc.contains(t)) allHits++;
+  }
+  final total = tokens.length;
+  if (titleHits == total) return 0.88;
+  if (allHits == total) return 0.68;
+  return (0.75 * (titleHits / total) + 0.25 * (allHits / total)).clamp(0.0, 1.0);
+}
+
+int computeHealthScore({
+  required String queryLc,
+  required String title,
+  required String desc,
+  required int seeders,
+  required int leechers,
+  required int downloads,
+  required HealthStatus health,
+}) {
+  final rel = relevanceScore(queryLc, title.toLowerCase(), desc.toLowerCase());
+  final avail = switch (health) {
+    HealthStatus.webSeed => 0.85,
+    HealthStatus.unknown => 0.45,
+    _ => (math.log(1 + seeders) / math.log(51)).clamp(0.0, 1.0),
+  };
+  final stability = switch (health) {
+    HealthStatus.webSeed => 0.90,
+    HealthStatus.unknown => 0.40,
+    _ => wilsonLowerBound(seeders, leechers),
+  };
+  final pop = (math.log(1 + downloads) / math.log(50001)).clamp(0.0, 1.0);
+  final raw = health.gate * (0.42 * rel + 0.30 * avail + 0.16 * stability + 0.12 * pop);
+  return (raw * 100).round().clamp(1, 100);
+}
+
+List<DiscoverItem> sortDiscoverItems(List<DiscoverItem> input, SortMode mode) {
+  final list = List<DiscoverItem>.from(input);
+  list.sort((a, b) => switch (mode) {
+        SortMode.bestMatch => b.score != a.score
+            ? b.score.compareTo(a.score)
+            : (b.seeders != a.seeders ? b.seeders.compareTo(a.seeders) : b.downloads.compareTo(a.downloads)),
+        SortMode.mostSeeders => _compareBySeeders(a, b),
+        SortMode.largestSize => b.sizeBytes != a.sizeBytes
+            ? b.sizeBytes.compareTo(a.sizeBytes)
+            : b.score.compareTo(a.score),
+        SortMode.smallestSize => _compareSmallest(a, b),
+        SortMode.mostDownloaded => b.downloads != a.downloads
+            ? b.downloads.compareTo(a.downloads)
+            : b.score.compareTo(a.score),
+      });
+  return list;
+}
+
+int _compareBySeeders(DiscoverItem a, DiscoverItem b) {
+  int tier(DiscoverItem i) => switch (i.health) {
+        HealthStatus.healthy => 4,
+        HealthStatus.lowPeers => 3,
+        HealthStatus.webSeed => 2,
+        HealthStatus.unknown => 1,
+        HealthStatus.dead => 0,
+      };
+  final ta = tier(a);
+  final tb = tier(b);
+  if (tb != ta) return tb.compareTo(ta);
+  if (b.seeders != a.seeders) return b.seeders.compareTo(a.seeders);
+  return b.downloads.compareTo(a.downloads);
+}
+
+int _compareSmallest(DiscoverItem a, DiscoverItem b) {
+  final sa = a.sizeBytes == 0 ? 1 << 62 : a.sizeBytes;
+  final sb = b.sizeBytes == 0 ? 1 << 62 : b.sizeBytes;
+  if (sa != sb) return sa.compareTo(sb);
+  return b.score.compareTo(a.score);
+}
+
+/// Multi-source open-data & public-domain torrent search engine (ZERO piracy indexers, ZERO result cap):
+/// 1. Full Academic Torrents XML catalog (3,764+ LLMs, GGUFs, datasets, papers & courses, cached 12h)
+/// 2. Live BEP-15 UDP tracker scraper (`tracker.opentrackr.org:1337`, `open.demonii.com:1337`)
+/// 3. Internet Archive paginated search (`rows=100` + Load More) with real cover thumbnails
 class TorrentSearchService {
-  static const String _backendBase = 'https://torrentapi-nine.vercel.app/';
+  static const _academicDbUrl = 'https://academictorrents.com/database.xml';
+  static const _archivePageSize = 100;
+  static const _scrapeHosts = [('tracker.opentrackr.org', 1337), ('open.demonii.com', 1337)];
+  static const _llmKeywords = [
+    'gguf', 'llm', 'llama', 'qwen', 'gemma', 'mistral', 'mixtral', 'deepseek',
+    'lora', 'safetensors', 'stable diffusion', 'whisper', 'transformer', 'gpt',
+    'bert', 'weights', 'checkpoint', 'model', 'neural', 'falcon', 'phi-', 'embedding',
+  ];
 
-  final HttpClient _client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
+  static List<_AcademicEntry>? _academicCache;
+  static DateTime? _academicFetchedAt;
 
-  Future<List<DiscoverItem>> search(String query) async {
-    final results = await Future.wait([
-      _searchUnified(query).catchError((_) => <DiscoverItem>[]),
-      _searchInternetArchive(query).catchError((_) => <DiscoverItem>[]),
-    ]);
+  static Future<List<_AcademicEntry>> _loadAcademicIndex() async {
+    if (_academicCache != null &&
+        _academicFetchedAt != null &&
+        DateTime.now().difference(_academicFetchedAt!).inHours < 12) {
+      return _academicCache!;
+    }
+    final cacheFile = File('${Directory.systemTemp.path}/rawtorrent_academic_db.xml');
+    String? xml;
+    try {
+      if (cacheFile.existsSync()) {
+        final age = DateTime.now().difference(cacheFile.lastModifiedSync());
+        if (age.inHours < 12) {
+          xml = cacheFile.readAsStringSync();
+        }
+      }
+    } catch (_) {}
 
-    final flat = results.expand((r) => r).toList();
-    final byHash = <String, DiscoverItem>{};
-
-    for (final item in flat) {
-      final key = item.infoHash ?? item.id;
-      if (!byHash.containsKey(key) || item.seeders > byHash[key]!.seeders) {
-        byHash[key] = item;
+    if (xml == null || xml.isEmpty) {
+      final client = HttpClient()..connectionTimeout = const Duration(seconds: 12);
+      try {
+        final req = await client.getUrl(Uri.parse(_academicDbUrl));
+        req.headers.set(HttpHeaders.userAgentHeader, 'RawTorrent/0.2');
+        final res = await req.close().timeout(const Duration(seconds: 20));
+        if (res.statusCode == 200) {
+          final body = await res.transform(utf8.decoder).join();
+          if (body.contains('<item>')) {
+            xml = body;
+            try {
+              cacheFile.writeAsStringSync(body);
+            } catch (_) {}
+          }
+        }
+      } catch (_) {
+        try {
+          if (cacheFile.existsSync()) xml = cacheFile.readAsStringSync();
+        } catch (_) {}
+      } finally {
+        client.close(force: true);
       }
     }
 
-    final merged = byHash.values.toList()
-      ..sort((a, b) => b.seeders.compareTo(a.seeders));
+    if (xml == null || xml.isEmpty) return const [];
+    final entries = _parseAcademicXml(xml);
+    if (entries.isNotEmpty) {
+      _academicCache = entries;
+      _academicFetchedAt = DateTime.now();
+    }
+    return entries;
+  }
+
+  static String? _tag(String block, String tag) {
+    final open = '<$tag>';
+    final close = '</$tag>';
+    final i = block.indexOf(open);
+    if (i < 0) return null;
+    final start = i + open.length;
+    final end = block.indexOf(close, start);
+    if (end < 0) return null;
+    var inner = block.substring(start, end).trim();
+    if (inner.startsWith('<![CDATA[')) {
+      inner = inner.substring(9);
+      if (inner.endsWith(']]>')) inner = inner.substring(0, inner.length - 3);
+    }
+    return inner;
+  }
+
+  static List<_AcademicEntry> _parseAcademicXml(String xml) {
+    final out = <_AcademicEntry>[];
+    var cursor = 0;
+    while (true) {
+      final s = xml.indexOf('<item>', cursor);
+      if (s < 0) break;
+      final e = xml.indexOf('</item>', s + 6);
+      if (e < 0) break;
+      final block = xml.substring(s + 6, e);
+      cursor = e + 7;
+
+      final hash = (_tag(block, 'infohash') ?? '').trim().toLowerCase();
+      if (hash.length != 40 || !RegExp(r'^[0-9a-f]{40}$').hasMatch(hash)) continue;
+      final title = _cleanText(_tag(block, 'title') ?? '');
+      if (title.isEmpty) continue;
+      final category = _cleanText(_tag(block, 'category') ?? 'Dataset');
+      final desc = _cleanText(_tag(block, 'description') ?? '');
+      final sizeBytes = int.tryParse((_tag(block, 'size') ?? '0').trim()) ?? 0;
+      final titleLc = title.toLowerCase();
+      final descLc = desc.toLowerCase();
+      final isAi = _llmKeywords.any((k) => titleLc.contains(k) || descLc.contains(k));
+      final displayCat = isAi
+          ? 'LLMs & AI'
+          : (category.toLowerCase() == 'paper' ? 'Books' : 'Datasets');
+
+      out.add(_AcademicEntry(
+        title: title,
+        category: category,
+        displayCategory: displayCat,
+        infoHash: hash,
+        description: desc,
+        sizeBytes: sizeBytes,
+        titleLc: titleLc,
+        descLc: descLc,
+      ));
+    }
+    return out;
+  }
+
+  static Uint8List? _hexTo20(String hex) {
+    if (hex.length != 40) return null;
+    final out = Uint8List(20);
+    for (var i = 0; i < 20; i++) {
+      final v = int.tryParse(hex.substring(i * 2, i * 2 + 2), radix: 16);
+      if (v == null) return null;
+      out[i] = v;
+    }
+    return out;
+  }
+
+  static Future<Map<String, (int, int, int)>> _scrapeTracker(
+    String host,
+    int port,
+    List<String> hashes,
+  ) async {
+    final result = <String, (int, int, int)>{};
+    RawDatagramSocket? sock;
+    try {
+      final addrs = await InternetAddress.lookup(host).timeout(const Duration(seconds: 2));
+      final target = addrs.where((a) => a.type == InternetAddressType.IPv4).firstOrNull;
+      if (target == null) return result;
+      sock = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+
+      Future<Uint8List?> waitPacket(Duration timeout) async {
+        final c = Completer<Uint8List?>();
+        StreamSubscription<RawSocketEvent>? sub;
+        final timer = Timer(timeout, () {
+          sub?.cancel();
+          if (!c.isCompleted) c.complete(null);
+        });
+        sub = sock!.listen((ev) {
+          if (ev == RawSocketEvent.read) {
+            final dg = sock!.receive();
+            if (dg != null && !c.isCompleted) {
+              timer.cancel();
+              sub?.cancel();
+              c.complete(dg.data);
+            }
+          }
+        });
+        return c.future;
+      }
+
+      // BEP-15 connect
+      final connReq = ByteData(16)
+        ..setUint64(0, 0x41727101980)
+        ..setUint32(8, 0)
+        ..setUint32(12, 0x52415754);
+      sock.send(connReq.buffer.asUint8List(), target, port);
+      final connResp = await waitPacket(const Duration(milliseconds: 1600));
+      if (connResp == null || connResp.length < 16) return result;
+      final cbd = ByteData.sublistView(connResp);
+      if (cbd.getUint32(0) != 0) return result;
+      final connId = connResp.sublist(8, 16);
+
+      var tx = 1;
+      for (var off = 0; off < hashes.length; off += 74) {
+        final chunk = hashes.sublist(off, math.min(off + 74, hashes.length));
+        final valid = <String>[];
+        final bb = BytesBuilder(copy: false)..add(connId);
+        final hdr = ByteData(8)
+          ..setUint32(0, 2) // scrape
+          ..setUint32(4, tx++);
+        bb.add(hdr.buffer.asUint8List());
+        for (final h in chunk) {
+          final raw = _hexTo20(h);
+          if (raw != null) {
+            bb.add(raw);
+            valid.add(h);
+          }
+        }
+        if (valid.isEmpty) continue;
+        sock.send(bb.takeBytes(), target, port);
+        final resp = await waitPacket(const Duration(milliseconds: 1800));
+        if (resp == null || resp.length < 8) continue;
+        final rbd = ByteData.sublistView(resp);
+        if (rbd.getUint32(0) != 2) continue;
+        final count = math.min((resp.length - 8) ~/ 12, valid.length);
+        for (var i = 0; i < count; i++) {
+          final p = 8 + i * 12;
+          final s = rbd.getUint32(p);
+          final c = rbd.getUint32(p + 4);
+          final l = rbd.getUint32(p + 8);
+          result[valid[i]] = (s, c, l);
+        }
+      }
+    } catch (_) {
+    } finally {
+      sock?.close();
+    }
+    return result;
+  }
+
+  static Future<Map<String, (int, int, int)>> _scrapeAll(List<String> hashes) async {
+    if (hashes.isEmpty) return {};
+    final subset = hashes.length > 222 ? hashes.sublist(0, 222) : hashes;
+    final maps = await Future.wait(
+      _scrapeHosts.map((t) => _scrapeTracker(t.$1, t.$2, subset)),
+    );
+    final merged = <String, (int, int, int)>{};
+    for (final m in maps) {
+      for (final e in m.entries) {
+        final cur = merged[e.key];
+        if (cur == null) {
+          merged[e.key] = e.value;
+        } else {
+          merged[e.key] = (
+            math.max(cur.$1, e.value.$1),
+            math.max(cur.$2, e.value.$2),
+            math.max(cur.$3, e.value.$3),
+          );
+        }
+      }
+    }
     return merged;
   }
 
-  /// Calls the unified backend. Parameter name is `query` (not `q`).
-  Future<List<DiscoverItem>> _searchUnified(String query) async {
-    final uri = Uri.parse(
-      '$_backendBase/api/v1/search?site=1337x,nyaasi,yts&query=${Uri.encodeComponent(query)}&limit=20',
-    );
-    final req = await _client.getUrl(uri);
-    req.headers.set(HttpHeaders.userAgentHeader, 'RawTorrent/1.0');
-    final res = await req.close().timeout(const Duration(seconds: 20));
-    if (res.statusCode != 200) return [];
-
-    final body = await res.transform(utf8.decoder).join();
-    final decoded = jsonDecode(body) as Map<String, dynamic>;
-    final List<dynamic> data = decoded['data'] ?? [];
-
-    return data.map((d) {
-      final seeders = (d['seeders'] as num?)?.toInt() ?? 0;
-      final leechers = (d['leechers'] as num?)?.toInt() ?? 0;
-      final sizeBytes = (d['size_bytes'] as num?)?.toInt() ?? 0;
-      final foundOn = (d['found_on'] as List?)?.join(', ') ?? '';
-
-      return DiscoverItem(
-        id: 'tap_${d['hash'] ?? d['name']}',
-        title: d['name']?.toString() ?? '',
-        subtitle: '$foundOn · $seeders seeders · $leechers leechers',
-        category: 'Torrent',
-        magnetUri: d['magnet']?.toString(),
-        infoHash: d['hash']?.toString(),
-        seeders: seeders,
-        leechers: leechers,
-        sizeLabel: _fmtBytes(sizeBytes),
-        source: 'unified',
-      );
-    }).toList();
-  }
-
-  /// Existing Internet Archive adapter, kept as a legal fallback source.
-  Future<List<DiscoverItem>> _searchInternetArchive(String query) async {
-    final safeQ = query.replaceAll('"', '').replaceAll("'", '');
-    if (safeQ.isEmpty) return [];
-    final apiQuery =
-        '($safeQ) AND (collection:opensource_movies OR collection:opensource_audio OR collection:opensource_software OR collection:publicdomain) AND format:"Archive BitTorrent"';
+  Future<(List<DiscoverItem>, int)> searchArchivePage(
+    String query,
+    String category, {
+    int start = 0,
+  }) async {
+    final q = query.trim().replaceAll('"', '').replaceAll("'", '');
+    if (q.isEmpty) return (<DiscoverItem>[], 0);
+    final clause = switch (category) {
+      'LLMs & AI' => 'AND (mediatype:data OR collection:opensource_software OR mediatype:software)',
+      'Datasets' => 'AND (mediatype:data OR collection:opensource)',
+      'Books' => 'AND (mediatype:texts OR collection:gutenberg OR collection:opensource)',
+      'Open Movies' => 'AND (collection:opensource_movies OR mediatype:movies)',
+      'Audio' => 'AND (collection:opensource_audio OR mediatype:audio)',
+      'Software' || 'Linux ISOs' => 'AND (collection:opensource_software OR mediatype:software)',
+      _ => '',
+    };
+    final fullQ = clause.isEmpty
+        ? '($q) AND format:"Archive BitTorrent"'
+        : '($q) $clause AND format:"Archive BitTorrent"';
     final uri = Uri.https('archive.org', '/advancedsearch.php', {
-      'q': apiQuery,
-      'fl[]': ['identifier', 'title', 'description', 'downloads', 'item_size', 'mediatype'],
-      'rows': '20',
+      'q': fullQ,
+      'fl[]': ['identifier', 'title', 'description', 'downloads', 'item_size', 'mediatype', 'creator', 'year'],
+      'rows': '$_archivePageSize',
+      'start': '$start',
       'sort[]': 'downloads desc',
       'output': 'json',
     });
-    final req = await _client.getUrl(uri);
-    req.headers.set(HttpHeaders.userAgentHeader, 'RawTorrent/1.0');
-    final res = await req.close().timeout(const Duration(seconds: 12));
-    if (res.statusCode != 200) return [];
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 12);
+    try {
+      final req = await client.getUrl(uri);
+      req.headers.set(HttpHeaders.userAgentHeader, 'RawTorrent/0.2');
+      final res = await req.close().timeout(const Duration(seconds: 16));
+      if (res.statusCode != 200) return (<DiscoverItem>[], 0);
+      final body = await res.transform(utf8.decoder).join();
+      final decoded = jsonDecode(body) as Map<String, dynamic>;
+      final resp = decoded['response'] as Map<String, dynamic>?;
+      final total = (resp?['numFound'] as num?)?.toInt() ?? 0;
+      final docs = (resp?['docs'] as List<dynamic>?) ?? const [];
+      final qLc = q.toLowerCase();
 
-    final body = await res.transform(utf8.decoder).join();
-    final decoded = jsonDecode(body) as Map<String, dynamic>;
-    final docs = ((decoded['response'] as Map<String, dynamic>?)?['docs'] as List<dynamic>?) ?? const [];
+      String firstStr(dynamic v) =>
+          v is List ? (v.firstOrNull?.toString() ?? '') : (v?.toString() ?? '');
 
-    final items = <DiscoverItem>[];
-    for (final d in docs) {
-      if (d is! Map<String, dynamic>) continue;
-      final id = (d['identifier'] as String?)?.trim() ?? '';
-      if (id.isEmpty) continue;
-      final title = (d['title'] is List ? (d['title'] as List).firstOrNull?.toString() : d['title']?.toString()) ?? id;
-      final descRaw = d['description'] is List ? (d['description'] as List).firstOrNull?.toString() : d['description']?.toString();
-      final desc = (descRaw ?? 'Public-domain / open-license archive item').replaceAll(RegExp(r'<[^>]*>'), '').trim();
-      final sizeBytes = d['item_size'] is num ? (d['item_size'] as num).toInt() : null;
-      final dlCount = d['downloads'] is num ? (d['downloads'] as num).toInt() : 0;
-      final media = (d['mediatype'] as String?) ?? 'Open Archive';
-      items.add(DiscoverItem(
-        id: id,
-        title: title,
-        subtitle: desc.length > 96 ? '${desc.substring(0, 96)}…' : desc,
-        category: media,
-        torrentUrl: 'https://archive.org/download/$id/${id}_archive.torrent',
-        sizeLabel: _fmtBytes(sizeBytes),
-        downloads: dlCount,
-        source: 'archive',
+      final out = <DiscoverItem>[];
+      for (final d in docs) {
+        if (d is! Map<String, dynamic>) continue;
+        final id = (d['identifier'] as String?)?.trim() ?? '';
+        if (id.isEmpty) continue;
+        final title = firstStr(d['title']).isNotEmpty ? firstStr(d['title']) : id;
+        final rawDesc = _cleanText(firstStr(d['description']));
+        final fullDesc = rawDesc.isNotEmpty
+            ? rawDesc
+            : 'Archive.org public-license item with built-in HTTP web-seeds.';
+        final sizeBytes = d['item_size'] is num ? (d['item_size'] as num).toInt() : 0;
+        final dlCount = d['downloads'] is num ? (d['downloads'] as num).toInt() : 0;
+        final media = switch (d['mediatype']?.toString() ?? '') {
+          'texts' => 'Books',
+          'movies' => 'Open Movies',
+          'audio' => 'Audio',
+          'software' => 'Software',
+          'data' => 'Datasets',
+          final other when other.isNotEmpty => other,
+          _ => 'Archive',
+        };
+        final score = computeHealthScore(
+          queryLc: qLc,
+          title: title,
+          desc: fullDesc,
+          seeders: 0,
+          leechers: 0,
+          downloads: dlCount,
+          health: HealthStatus.webSeed,
+        );
+        out.add(DiscoverItem(
+          id: id,
+          title: title,
+          subtitle: fullDesc.length > 100 ? '${fullDesc.substring(0, 100)}…' : fullDesc,
+          fullDescription: fullDesc,
+          category: media,
+          torrentUrl: 'https://archive.org/download/$id/${id}_archive.torrent',
+          thumbnailUrl: 'https://archive.org/services/img/$id',
+          creator: _cleanText(firstStr(d['creator'])),
+          year: firstStr(d['year']),
+          health: HealthStatus.webSeed,
+          sizeBytes: sizeBytes,
+          sizeLabel: _fmtBytes(sizeBytes),
+          downloads: dlCount,
+          score: score,
+          source: 'Archive',
+        ));
+      }
+      return (out, total);
+    } catch (_) {
+      return (<DiscoverItem>[], 0);
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  Future<SearchBatch> search(String query, String category) async {
+    final q = query.trim();
+    if (q.isEmpty) {
+      return const SearchBatch(
+        items: _curatedCatalog,
+        academicMatches: 0,
+        archiveTotal: 0,
+        archiveLoaded: 0,
+      );
+    }
+    final qLc = q.toLowerCase();
+    final tokens = qLc.split(RegExp(r'\s+')).where((t) => t.isNotEmpty).toList();
+
+    final results = await Future.wait([
+      _loadAcademicIndex(),
+      searchArchivePage(q, category, start: 0),
+    ]);
+    final acadAll = results[0] as List<_AcademicEntry>;
+    final (archiveItems, archiveTotal) = results[1] as (List<DiscoverItem>, int);
+
+    final acadHits = acadAll.where((e) {
+      final catOk = switch (category) {
+        'All' => true,
+        'LLMs & AI' => e.displayCategory == 'LLMs & AI',
+        'Datasets' => e.displayCategory == 'Datasets' || e.displayCategory == 'LLMs & AI',
+        'Books' => e.displayCategory == 'Books' || e.category.toLowerCase() == 'paper',
+        _ => false,
+      };
+      if (!catOk) return false;
+      return tokens.every(
+        (t) => e.titleLc.contains(t) || e.descLc.contains(t) || e.infoHash.contains(t),
+      );
+    }).toList();
+
+    acadHits.sort((a, b) => relevanceScore(qLc, b.titleLc, b.descLc)
+        .compareTo(relevanceScore(qLc, a.titleLc, a.descLc)));
+
+    final scrape = await _scrapeAll(acadHits.map((e) => e.infoHash).toList());
+    final seen = <String>{};
+    final out = <DiscoverItem>[];
+
+    for (final e in acadHits) {
+      if (!seen.add(e.infoHash)) continue;
+      final sData = scrape[e.infoHash];
+      final seeders = sData?.$1 ?? 0;
+      final completed = sData?.$2 ?? 0;
+      final leechers = sData?.$3 ?? 0;
+      final health = sData == null
+          ? HealthStatus.unknown
+          : (seeders >= 10
+              ? HealthStatus.healthy
+              : (seeders >= 1 ? HealthStatus.lowPeers : HealthStatus.dead));
+      final score = computeHealthScore(
+        queryLc: qLc,
+        title: e.title,
+        desc: e.description,
+        seeders: seeders,
+        leechers: leechers,
+        downloads: completed,
+        health: health,
+      );
+      out.add(DiscoverItem(
+        id: 'at_${e.infoHash}',
+        title: e.title,
+        subtitle: e.description.length > 100
+            ? '${e.description.substring(0, 100)}…'
+            : (e.description.isNotEmpty ? e.description : 'Academic Torrents · ${e.category}'),
+        fullDescription: e.description,
+        category: e.displayCategory,
+        torrentUrl: 'https://academictorrents.com/download/${e.infoHash}.torrent',
+        infoHash: e.infoHash,
+        creator: 'Academic Torrents',
+        seeders: seeders,
+        leechers: leechers,
+        health: health,
+        sizeBytes: e.sizeBytes,
+        sizeLabel: _fmtBytes(e.sizeBytes),
+        downloads: completed,
+        score: score,
+        source: 'Academic',
       ));
     }
-    return items;
+
+    for (final it in archiveItems) {
+      if (seen.add(it.id)) out.add(it);
+    }
+
+    return SearchBatch(
+      items: sortDiscoverItems(out, SortMode.bestMatch),
+      academicMatches: acadHits.length,
+      archiveTotal: archiveTotal,
+      archiveLoaded: archiveItems.length,
+    );
   }
 }
 
@@ -233,13 +793,31 @@ class DiscoverPage extends StatefulWidget {
 class _DiscoverPageState extends State<DiscoverPage> {
   final TextEditingController _queryCtrl = TextEditingController();
   final FocusNode _queryFocus = FocusNode();
+  final TorrentSearchService _service = TorrentSearchService();
+
   bool _searching = false;
+  bool _loadingMore = false;
+  bool _hideDead = false;
+  SortMode _sortMode = SortMode.bestMatch;
   String? _searchError;
+  String? _expandedId;
   String _activeCategory = 'All';
   List<DiscoverItem> _results = const [];
+  int _academicMatches = 0;
+  int _archiveTotal = 0;
+  int _archiveLoaded = 0;
   final Set<String> _downloadingIds = {};
 
-  static const _categories = ['All', 'Open Movies', 'Linux ISOs', 'Audio', 'Software'];
+  static const _categories = [
+    'All',
+    'LLMs & AI',
+    'Datasets',
+    'Books',
+    'Open Movies',
+    'Audio',
+    'Software',
+    'Linux ISOs',
+  ];
 
   @override
   void initState() {
@@ -261,23 +839,32 @@ class _DiscoverPageState extends State<DiscoverPage> {
     if (q.isEmpty) {
       setState(() {
         _results = const [];
+        _academicMatches = 0;
+        _archiveTotal = 0;
+        _archiveLoaded = 0;
+        _expandedId = null;
         _searchError = null;
       });
       return;
     }
     setState(() {
       _searching = true;
+      _loadingMore = false;
+      _expandedId = null;
       _searchError = null;
     });
 
     try {
-      final items = await TorrentSearchService().search(q);
+      final batch = await _service.search(q, _activeCategory);
       if (!mounted) return;
       setState(() {
-        _results = items;
+        _results = batch.items;
+        _academicMatches = batch.academicMatches;
+        _archiveTotal = batch.archiveTotal;
+        _archiveLoaded = batch.archiveLoaded;
         _searching = false;
-        if (items.isEmpty) {
-          _searchError = 'No torrents found for "$q".';
+        if (batch.items.isEmpty) {
+          _searchError = 'No open-data or public-domain torrents found for "$q".';
         }
       });
     } catch (e) {
@@ -289,33 +876,50 @@ class _DiscoverPageState extends State<DiscoverPage> {
     }
   }
 
+  Future<void> _loadMore() async {
+    if (_loadingMore || _archiveLoaded >= _archiveTotal) return;
+    final q = _queryCtrl.text.trim();
+    if (q.isEmpty) return;
+    setState(() => _loadingMore = true);
+    try {
+      final (more, total) = await _service.searchArchivePage(
+        q,
+        _activeCategory,
+        start: _archiveLoaded,
+      );
+      if (!mounted) return;
+      final existing = _results.map((e) => e.id).toSet();
+      final next = List<DiscoverItem>.from(_results);
+      for (final m in more) {
+        if (existing.add(m.id)) next.add(m);
+      }
+      setState(() {
+        _results = next;
+        _archiveLoaded += more.length;
+        _archiveTotal = math.max(total, _archiveLoaded);
+        _loadingMore = false;
+      });
+    } catch (_) {
+      if (mounted) setState(() => _loadingMore = false);
+    }
+  }
+
   Future<void> _downloadDirect(DiscoverItem item) async {
     if (_downloadingIds.contains(item.id)) return;
     HapticFeedback.lightImpact();
     setState(() => _downloadingIds.add(item.id));
     try {
-      if (item.magnetUri != null && item.magnetUri!.isNotEmpty) {
-        final (id, err) = await EngineBridge.addMagnet(item.magnetUri!);
-        if (id >= 0) {
-          widget.onAdded(item.title);
-        } else {
-          widget.onError(err.isNotEmpty ? err : 'Could not add magnet');
-        }
-        return;
-      }
-
       final url = item.torrentUrl;
       if (url == null || url.isEmpty) {
         widget.onError('No .torrent link available for this item.');
         return;
       }
-
       final client = HttpClient()..connectionTimeout = const Duration(seconds: 12);
       try {
         final req = await client.getUrl(Uri.parse(url));
         req.followRedirects = true;
-        req.headers.set(HttpHeaders.userAgentHeader, 'RawTorrent/1.0');
-        final res = await req.close().timeout(const Duration(seconds: 15));
+        req.headers.set(HttpHeaders.userAgentHeader, 'RawTorrent/0.2');
+        final res = await req.close().timeout(const Duration(seconds: 18));
         if (res.statusCode != 200) {
           widget.onError('Could not fetch .torrent (HTTP ${res.statusCode})');
           return;
@@ -351,13 +955,60 @@ class _DiscoverPageState extends State<DiscoverPage> {
     }
   }
 
+  Widget _buildPoster(DiscoverItem item) {
+    final fallback = Container(
+      width: 50,
+      height: 60,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(10),
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: artworkGradientFor(item.title),
+        ),
+      ),
+      alignment: Alignment.center,
+      child: Text(
+        switch (item.category) {
+          'LLMs & AI' => 'AI',
+          'Datasets' => 'DB',
+          'Books' => 'BK',
+          'Open Movies' => 'MV',
+          'Audio' => 'AU',
+          'Linux ISOs' => 'OS',
+          _ => '↓',
+        },
+        style: musicStyle(color: const Color(0xFFFFFFFF), size: 13, weight: FontWeight.w800),
+      ),
+    );
+    final url = item.thumbnailUrl;
+    if (url == null || url.isEmpty) return fallback;
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(10),
+      child: Image.network(
+        url,
+        width: 50,
+        height: 60,
+        fit: BoxFit.cover,
+        errorBuilder: (_, _, _) => fallback,
+        loadingBuilder: (_, child, progress) => progress == null ? child : fallback,
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final p = MusicTheme.of(context);
     final showingCurated = _queryCtrl.text.trim().isEmpty && _results.isEmpty;
-    final items = showingCurated
+    final rawList = showingCurated
         ? _curatedCatalog.where((i) => _activeCategory == 'All' || i.category == _activeCategory).toList()
         : _results;
+    final deadCount = rawList.where((i) => i.health == HealthStatus.dead).length;
+    final filtered = _hideDead
+        ? rawList.where((i) => i.health != HealthStatus.dead).toList()
+        : rawList;
+    final items = sortDiscoverItems(filtered, _sortMode);
+    final canLoadMore = !showingCurated && _archiveLoaded < _archiveTotal && _archiveTotal > 0;
 
     return SafeArea(
       bottom: false,
@@ -372,8 +1023,8 @@ class _DiscoverPageState extends State<DiscoverPage> {
           Padding(
             padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
             child: Text(
-              'Search open torrents and download straight into RawTorrent.',
-              style: musicStyle(color: p.textSecondary, size: 13, height: 1.3),
+              'Full Academic Torrents (LLMs, datasets, papers) + Internet Archive (books, movies, audio, software) with live peer health & zero caps.',
+              style: musicStyle(color: p.textSecondary, size: 12.5, height: 1.32),
             ),
           ),
           Padding(
@@ -405,14 +1056,14 @@ class _DiscoverPageState extends State<DiscoverPage> {
                           if (_queryCtrl.text.isEmpty)
                             IgnorePointer(
                               child: Text(
-                                'Search torrents…',
-                                style: musicStyle(color: p.textTertiary, size: 15, weight: FontWeight.w500),
+                                'Search LLMs, datasets, books, movies…',
+                                style: musicStyle(color: p.textTertiary, size: 14.5, weight: FontWeight.w500),
                               ),
                             ),
                           EditableText(
                             controller: _queryCtrl,
                             focusNode: _queryFocus,
-                            style: musicStyle(color: p.text, size: 15, weight: FontWeight.w500),
+                            style: musicStyle(color: p.text, size: 14.5, weight: FontWeight.w500),
                             cursorColor: p.accent,
                             backgroundCursorColor: p.fill,
                             showCursor: true,
@@ -431,6 +1082,10 @@ class _DiscoverPageState extends State<DiscoverPage> {
                           _queryCtrl.clear();
                           setState(() {
                             _results = const [];
+                            _academicMatches = 0;
+                            _archiveTotal = 0;
+                            _archiveLoaded = 0;
+                            _expandedId = null;
                             _searchError = null;
                           });
                           _queryFocus.requestFocus();
@@ -474,9 +1129,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
                   onTap: () {
                     HapticFeedback.selectionClick();
                     setState(() => _activeCategory = c);
-                    if (_queryCtrl.text.trim().isNotEmpty) {
-                      _search(_queryCtrl.text);
-                    }
+                    if (_queryCtrl.text.trim().isNotEmpty) _search(_queryCtrl.text);
                   },
                   child: Container(
                     padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
@@ -498,12 +1151,79 @@ class _DiscoverPageState extends State<DiscoverPage> {
               },
             ),
           ),
-          const SizedBox(height: 18),
+          const SizedBox(height: 8),
+          // Sort pills + Hide Dead toggle
+          SizedBox(
+            height: 32,
+            child: ListView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 20),
+              children: [
+                for (final mode in SortMode.values)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 6),
+                    child: GestureDetector(
+                      onTap: () {
+                        HapticFeedback.selectionClick();
+                        setState(() => _sortMode = mode);
+                      },
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: _sortMode == mode ? p.accentSoft : p.fill,
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(
+                            color: _sortMode == mode ? p.accent : p.hairline,
+                          ),
+                        ),
+                        child: Text(
+                          mode.label,
+                          style: musicStyle(
+                            color: _sortMode == mode ? p.accent : p.textSecondary,
+                            size: 11.5,
+                            weight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                GestureDetector(
+                  onTap: () {
+                    HapticFeedback.selectionClick();
+                    setState(() => _hideDead = !_hideDead);
+                  },
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: _hideDead ? const Color(0x28FF453A) : p.fill,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(
+                        color: _hideDead ? const Color(0xFFFF453A) : p.hairline,
+                      ),
+                    ),
+                    child: Text(
+                      'Hide Dead ($deadCount)',
+                      style: musicStyle(
+                        color: _hideDead ? const Color(0xFFFF453A) : p.textSecondary,
+                        size: 11.5,
+                        weight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 16),
           Padding(
             padding: const EdgeInsets.fromLTRB(20, 0, 20, 10),
             child: Text(
-              showingCurated ? 'Featured Open-Source' : 'Search Results',
-              style: musicStyle(color: p.text, size: 20, weight: FontWeight.w800, tracking: -0.4),
+              showingCurated
+                  ? 'Featured Open-Source, LLMs & ISOs'
+                  : '$_academicMatches Academic + $_archiveTotal Archive (${_results.length} loaded)',
+              style: musicStyle(color: p.text, size: 17.5, weight: FontWeight.w800, tracking: -0.3),
             ),
           ),
           if (_searchError != null)
@@ -522,91 +1242,172 @@ class _DiscoverPageState extends State<DiscoverPage> {
             Padding(
               padding: const EdgeInsets.all(24),
               child: Center(
-                child: Text('Searching…', style: musicStyle(color: p.textSecondary, size: 14)),
+                child: Text(
+                  'Searching catalogs & checking live peer health…',
+                  style: musicStyle(color: p.textSecondary, size: 13),
+                ),
               ),
             )
-          else
-            for (final item in items)
+          else ...[
+            for (final item in items) _buildCard(item, p),
+            if (canLoadMore)
               Padding(
-                padding: const EdgeInsets.fromLTRB(20, 0, 20, 10),
-                child: Container(
-                  padding: const EdgeInsets.all(14),
-                  decoration: BoxDecoration(
-                    color: p.isDark ? p.card : p.groupedBg,
-                    borderRadius: BorderRadius.circular(16),
-                  ),
-                  child: Row(
-                    children: [
-                      Container(
-                        width: 48,
-                        height: 48,
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(12),
-                          gradient: LinearGradient(
-                            begin: Alignment.topLeft,
-                            end: Alignment.bottomRight,
-                            colors: artworkGradientFor(item.title),
-                          ),
-                        ),
-                        alignment: Alignment.center,
-                        child: const AMGlyph(AMIcon.download, size: 20, color: Color(0xFFFFFFFF)),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              item.title,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: musicStyle(color: p.text, size: 14.5, weight: FontWeight.w700),
-                            ),
-                            const SizedBox(height: 2),
-                            Text(
-                              item.subtitle,
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: musicStyle(color: p.textSecondary, size: 12, height: 1.25),
-                            ),
-                            const SizedBox(height: 4),
-                            Text(
-                              [
-                                item.category,
-                                if (item.sizeLabel.isNotEmpty) item.sizeLabel,
-                                if (item.downloads > 0) '${item.downloads} downloads',
-                                if (item.seeders > 0) '${item.seeders} seeders',
-                                if (item.source.isNotEmpty) item.source,
-                              ].join(' · '),
-                              style: musicStyle(color: p.textTertiary, size: 11, weight: FontWeight.w600),
-                            ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      GestureDetector(
-                        onTap: () => _downloadDirect(item),
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 8),
-                          decoration: BoxDecoration(
-                            color: _downloadingIds.contains(item.id) ? p.fill : p.accent,
-                            borderRadius: BorderRadius.circular(999),
-                          ),
-                          child: Text(
-                            _downloadingIds.contains(item.id) ? 'Adding…' : 'Get',
-                            style: musicStyle(
-                              color: _downloadingIds.contains(item.id) ? p.textSecondary : const Color(0xFFFFFFFF),
-                              size: 12.5,
-                              weight: FontWeight.w800,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
+                padding: const EdgeInsets.fromLTRB(20, 4, 20, 12),
+                child: GestureDetector(
+                  onTap: _loadMore,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(vertical: 14),
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: p.isDark ? p.card : p.groupedBg,
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: p.hairline),
+                    ),
+                    child: Text(
+                      _loadingMore
+                          ? 'Loading next 100 results…'
+                          : 'Load More Results (${_archiveTotal - _archiveLoaded} more available)',
+                      style: musicStyle(color: p.accent, size: 13, weight: FontWeight.w800),
+                    ),
                   ),
                 ),
               ),
+          ],
         ],
+      ),
+    );
+  }
+
+  Widget _buildCard(DiscoverItem item, MusicPalette p) {
+    final busy = _downloadingIds.contains(item.id);
+    final expanded = _expandedId == item.id;
+    final peerText = switch (item.health) {
+      HealthStatus.healthy || HealthStatus.lowPeers => '↑${item.seeders} seed · ↓${item.leechers} peer',
+      HealthStatus.dead => '0 seeders (stalled)',
+      HealthStatus.webSeed => 'HTTP web-seed',
+      HealthStatus.unknown => 'Peers unverified',
+    };
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 0, 20, 10),
+      child: GestureDetector(
+        onTap: () => setState(() => _expandedId = expanded ? null : item.id),
+        child: Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: p.isDark ? p.card : p.groupedBg,
+            borderRadius: BorderRadius.circular(16),
+            border: item.health == HealthStatus.dead
+                ? Border.all(color: const Color(0x66FF453A))
+                : null,
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  _buildPoster(item),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                item.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: musicStyle(color: p.text, size: 14, weight: FontWeight.w700),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                              decoration: BoxDecoration(
+                                color: item.health.color.withValues(alpha: 0.16),
+                                borderRadius: BorderRadius.circular(999),
+                              ),
+                              child: Text(
+                                '${item.health.label} · ${item.score}',
+                                style: musicStyle(color: item.health.color, size: 10, weight: FontWeight.w800),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 3),
+                        Text(
+                          item.subtitle,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: musicStyle(color: p.textSecondary, size: 11.8, height: 1.25),
+                        ),
+                        const SizedBox(height: 5),
+                        Text(
+                          [
+                            item.category,
+                            peerText,
+                            if (item.sizeLabel.isNotEmpty) item.sizeLabel,
+                            if (item.downloads > 0) '${item.downloads} dl',
+                            if (item.creator.isNotEmpty) item.creator,
+                            if (item.year.isNotEmpty) item.year,
+                            item.source,
+                          ].join(' · '),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: musicStyle(color: p.textTertiary, size: 10.5, weight: FontWeight.w600),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  GestureDetector(
+                    onTap: () => _downloadDirect(item),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 8),
+                      decoration: BoxDecoration(
+                        color: busy ? p.fill : p.accent,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Text(
+                        busy ? '…' : 'Get',
+                        style: musicStyle(
+                          color: busy ? p.textSecondary : const Color(0xFFFFFFFF),
+                          size: 12,
+                          weight: FontWeight.w800,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              if (expanded) ...[
+                const SizedBox(height: 10),
+                Container(height: 1, color: p.hairline),
+                const SizedBox(height: 8),
+                Text(
+                  item.fullDescription,
+                  style: musicStyle(color: p.textSecondary, size: 12, height: 1.35),
+                ),
+                if (item.infoHash != null) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    'InfoHash: ${item.infoHash}',
+                    style: musicStyle(color: p.textTertiary, size: 10.5, weight: FontWeight.w600),
+                  ),
+                ],
+                if (item.health == HealthStatus.dead) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    'Warning: 0 live seeders returned by open trackers — download may stall unless web-seeds respond.',
+                    style: musicStyle(color: const Color(0xFFFF453A), size: 11, weight: FontWeight.w600),
+                  ),
+                ],
+              ],
+            ],
+          ),
+        ),
       ),
     );
   }

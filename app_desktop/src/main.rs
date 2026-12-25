@@ -115,8 +115,16 @@ struct DesktopApp {
     discover_cursor: usize,
     discover_focus: FocusHandle,
     discover_category: &'static str,
-    discover_results: Arc<Mutex<Option<Result<Vec<discover::DiscoverItem>, String>>>>,
+    discover_sort: discover::SortMode,
+    discover_hide_dead: bool,
+    discover_expanded_id: Option<String>,
+    discover_results: Arc<Mutex<Option<Result<discover::SearchBatch, String>>>>,
+    discover_more_results: Arc<Mutex<Option<Result<(Vec<discover::DiscoverItem>, usize), String>>>>,
+    discover_loading_more: bool,
     discover_shown: Vec<discover::DiscoverItem>,
+    discover_academic_matches: usize,
+    discover_archive_total: usize,
+    discover_archive_loaded: usize,
     discover_searching: bool,
     discover_error: Option<String>,
     discover_downloading: Arc<Mutex<HashSet<String>>>,
@@ -279,8 +287,16 @@ impl DesktopApp {
             discover_cursor: 0,
             discover_focus,
             discover_category: "All",
+            discover_sort: discover::SortMode::BestMatch,
+            discover_hide_dead: false,
+            discover_expanded_id: None,
             discover_results: Arc::new(Mutex::new(None)),
+            discover_more_results: Arc::new(Mutex::new(None)),
+            discover_loading_more: false,
             discover_shown: Vec::new(),
+            discover_academic_matches: 0,
+            discover_archive_total: 0,
+            discover_archive_loaded: 0,
             discover_searching: false,
             discover_error: None,
             discover_downloading: Arc::new(Mutex::new(HashSet::new())),
@@ -798,19 +814,48 @@ impl DesktopApp {
         let q = self.discover_query.trim().to_string();
         if q.is_empty() {
             self.discover_shown.clear();
+            self.discover_academic_matches = 0;
+            self.discover_archive_total = 0;
+            self.discover_archive_loaded = 0;
+            self.discover_expanded_id = None;
             self.discover_error = None;
             self.discover_searching = false;
+            self.discover_loading_more = false;
             cx.notify();
             return;
         }
         let cat = self.discover_category.to_string();
         let results_slot = self.discover_results.clone();
         self.discover_searching = true;
+        self.discover_loading_more = false;
+        self.discover_expanded_id = None;
         self.discover_error = None;
         let rt = self.rt.clone();
         rt.spawn(async move {
-            let res = discover::search_internet_archive(&q, &cat).await;
+            let res = discover::search_all(&q, &cat).await;
             if let Ok(mut g) = results_slot.lock() {
+                *g = Some(res);
+            }
+        });
+        cx.notify();
+    }
+
+    fn load_more_discover(&mut self, cx: &mut Context<Self>) {
+        if self.discover_loading_more || self.discover_archive_loaded >= self.discover_archive_total {
+            return;
+        }
+        let q = self.discover_query.trim().to_string();
+        if q.is_empty() {
+            return;
+        }
+        let cat = self.discover_category.to_string();
+        let start = self.discover_archive_loaded;
+        let slot = self.discover_more_results.clone();
+        self.discover_loading_more = true;
+        let rt = self.rt.clone();
+        rt.spawn(async move {
+            let res = discover::load_more_archive(&q, &cat, start).await;
+            if let Ok(mut g) = slot.lock() {
                 *g = Some(res);
             }
         });
@@ -822,20 +867,41 @@ impl DesktopApp {
             if let Some(res) = g.take() {
                 self.discover_searching = false;
                 match res {
-                    Ok(items) => {
-                        if items.is_empty() {
+                    Ok(batch) => {
+                        if batch.items.is_empty() {
                             self.discover_error = Some(format!(
-                                "No open-source / public-domain torrents found for \"{}\".",
+                                "No open-data or public-domain torrents found for \"{}\".",
                                 self.discover_query.trim()
                             ));
                         } else {
                             self.discover_error = None;
                         }
-                        self.discover_shown = items;
+                        self.discover_academic_matches = batch.academic_matches;
+                        self.discover_archive_total = batch.archive_total;
+                        self.discover_archive_loaded = batch.archive_loaded;
+                        self.discover_shown = batch.items;
+                        discover::sort_items(&mut self.discover_shown, self.discover_sort);
                     }
                     Err(err) => {
                         self.discover_error = Some(err);
                     }
+                }
+            }
+        }
+        if let Ok(mut g) = self.discover_more_results.lock() {
+            if let Some(res) = g.take() {
+                self.discover_loading_more = false;
+                if let Ok((more, total)) = res {
+                    self.discover_archive_loaded += more.len();
+                    self.discover_archive_total = total.max(self.discover_archive_loaded);
+                    let existing: HashSet<String> =
+                        self.discover_shown.iter().map(|i| i.id.clone()).collect();
+                    for item in more {
+                        if !existing.contains(&item.id) {
+                            self.discover_shown.push(item);
+                        }
+                    }
+                    discover::sort_items(&mut self.discover_shown, self.discover_sort);
                 }
             }
         }
@@ -922,7 +988,7 @@ impl DesktopApp {
     fn render_discover_page(&mut self, p: MusicPalette, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_discover_state();
         let showing_curated = self.discover_query.trim().is_empty() && self.discover_shown.is_empty();
-        let items: Vec<discover::DiscoverItem> = if showing_curated {
+        let mut items: Vec<discover::DiscoverItem> = if showing_curated {
             discover::curated_catalog()
                 .into_iter()
                 .filter(|i| self.discover_category == "All" || i.category == self.discover_category)
@@ -930,6 +996,15 @@ impl DesktopApp {
         } else {
             self.discover_shown.clone()
         };
+        let dead_count = items
+            .iter()
+            .filter(|i| i.health == discover::HealthStatus::Dead)
+            .count();
+        if self.discover_hide_dead {
+            items.retain(|i| i.health != discover::HealthStatus::Dead);
+        }
+        discover::sort_items(&mut items, self.discover_sort);
+
         let active_dl: HashSet<String> = self
             .discover_downloading
             .lock()
@@ -945,7 +1020,7 @@ impl DesktopApp {
             .map(|(b, _)| b)
             .unwrap_or(self.discover_query.len());
         let q_display: SharedString = if q_empty {
-            "Search open-source torrents (type, ←/→ cursor, Enter)…".into()
+            "Search LLMs, datasets, books, movies, ISOs… (type, ←/→ cursor, Enter)".into()
         } else {
             format!("{}|{}", &self.discover_query[..byte_pos], &self.discover_query[byte_pos..]).into()
         };
@@ -978,21 +1053,104 @@ impl DesktopApp {
             );
         }
 
+        let mut sort_row = div().flex().flex_wrap().items_center().gap_2();
+        for mode in discover::SortMode::ALL {
+            let sel = self.discover_sort == mode;
+            sort_row = sort_row.child(
+                div()
+                    .id(SharedString::from(format!("disc-sort-{}", mode.label())))
+                    .cursor_pointer()
+                    .px_2p5()
+                    .py_1()
+                    .rounded_lg()
+                    .bg(if sel { p.accent_soft } else { p.grouped_bg })
+                    .border_1()
+                    .border_color(if sel { p.accent } else { p.hairline })
+                    .text_xs()
+                    .font_weight(if sel { gpui::FontWeight::EXTRA_BOLD } else { gpui::FontWeight::MEDIUM })
+                    .text_color(if sel { p.accent } else { p.text_secondary })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        sounds::play(SoundKind::Click, this.sound_enabled);
+                        this.discover_sort = mode;
+                        discover::sort_items(&mut this.discover_shown, mode);
+                        cx.notify();
+                    }))
+                    .child(mode.label()),
+            );
+        }
+        sort_row = sort_row.child(
+            div()
+                .id("disc-hide-dead")
+                .cursor_pointer()
+                .px_2p5()
+                .py_1()
+                .rounded_lg()
+                .bg(if self.discover_hide_dead {
+                    rgba(0xFF453A26).into()
+                } else {
+                    p.grouped_bg
+                })
+                .border_1()
+                .border_color(if self.discover_hide_dead {
+                    rgb(0xFF453A).into()
+                } else {
+                    p.hairline
+                })
+                .text_xs()
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(if self.discover_hide_dead {
+                    rgb(0xFF453A).into()
+                } else {
+                    p.text_secondary
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    sounds::play(SoundKind::Toggle, this.sound_enabled);
+                    this.discover_hide_dead = !this.discover_hide_dead;
+                    cx.notify();
+                }))
+                .child(format!("Hide Dead ({dead_count})")),
+        );
+
         let mut list = div().flex().flex_col().gap_2();
         for item in items {
             let busy = active_dl.contains(&item.id);
+            let expanded = self.discover_expanded_id.as_deref() == Some(item.id.as_str());
             let grad = artwork_gradient(&item.title);
+            let (badge_bg, badge_fg): (gpui::Hsla, gpui::Hsla) = match item.health {
+                discover::HealthStatus::Healthy => (rgba(0x30D15826).into(), rgb(0x30D158).into()),
+                discover::HealthStatus::WebSeed => (rgba(0x0A84FF26).into(), rgb(0x0A84FF).into()),
+                discover::HealthStatus::LowPeers => (rgba(0xFF9F0A26).into(), rgb(0xFF9F0A).into()),
+                discover::HealthStatus::Dead => (rgba(0xFF453A26).into(), rgb(0xFF453A).into()),
+                discover::HealthStatus::Unknown => (rgba(0x8E8E9326).into(), p.text_secondary),
+            };
+            let peer_label = match item.health {
+                discover::HealthStatus::Healthy | discover::HealthStatus::LowPeers => {
+                    format!("↑{} seed · ↓{} peer", item.seeders, item.leechers)
+                }
+                discover::HealthStatus::Dead => "0 seeders (stalled)".to_string(),
+                discover::HealthStatus::WebSeed => "HTTP web-seed".to_string(),
+                discover::HealthStatus::Unknown => "Peers unverified".to_string(),
+            };
             let meta = {
-                let mut parts = vec![item.category.clone()];
+                let mut parts = vec![item.category.clone(), peer_label];
                 if !item.size_label.is_empty() {
                     parts.push(item.size_label.clone());
                 }
                 if item.downloads > 0 {
-                    parts.push(format!("{} downloads", item.downloads));
+                    parts.push(format!("{} dl", item.downloads));
                 }
+                if !item.creator.is_empty() {
+                    parts.push(item.creator.clone());
+                }
+                if !item.year.is_empty() {
+                    parts.push(item.year.clone());
+                }
+                parts.push(item.source.to_string());
                 parts.join(" · ")
             };
             let item_clone = item.clone();
+            let toggle_id = item.id.clone();
+            let health_text = format!("{} · {}", item.health.label(), item.score);
             list = list.child(
                 div()
                     .w_full()
@@ -1001,75 +1159,164 @@ impl DesktopApp {
                     .rounded_xl()
                     .bg(p.card)
                     .border_1()
-                    .border_color(p.hairline)
+                    .border_color(if item.health == discover::HealthStatus::Dead {
+                        rgba(0xFF453A44).into()
+                    } else {
+                        p.hairline
+                    })
                     .flex()
-                    .items_center()
-                    .gap_3()
+                    .flex_col()
+                    .gap_2()
                     .child(
                         div()
-                            .size(px(46.))
-                            .flex_shrink_0()
-                            .rounded_lg()
-                            .bg(linear_gradient(
-                                135.0,
-                                linear_color_stop(grad.0, 0.0),
-                                linear_color_stop(grad.1, 1.0),
-                            ))
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .text_color(rgb(0xFFFFFF))
-                            .font_weight(gpui::FontWeight::EXTRA_BOLD)
-                            .child("↓"),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
+                            .gap_3()
                             .child(
                                 div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(p.text)
-                                    .truncate()
-                                    .child(item.title.clone()),
+                                    .size(px(48.))
+                                    .flex_shrink_0()
+                                    .rounded_lg()
+                                    .bg(linear_gradient(
+                                        135.0,
+                                        linear_color_stop(grad.0, 0.0),
+                                        linear_color_stop(grad.1, 1.0),
+                                    ))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(rgb(0xFFFFFF))
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                    .child(match item.category.as_str() {
+                                        "LLMs & AI" => "AI",
+                                        "Datasets" => "DB",
+                                        "Books" => "BK",
+                                        "Open Movies" => "MV",
+                                        "Audio" => "AU",
+                                        "Linux ISOs" => "OS",
+                                        _ => "↓",
+                                    }),
                             )
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(p.text_secondary)
-                                    .truncate()
-                                    .child(item.subtitle.clone()),
+                                    .id(SharedString::from(format!("disc-exp-{}", item.id)))
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.discover_expanded_id.as_deref() == Some(toggle_id.as_str()) {
+                                            this.discover_expanded_id = None;
+                                        } else {
+                                            this.discover_expanded_id = Some(toggle_id.clone());
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.))
+                                                    .text_sm()
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(p.text)
+                                                    .truncate()
+                                                    .child(item.title.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_full()
+                                                    .bg(badge_bg)
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                                    .text_color(badge_fg)
+                                                    .child(health_text),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.text_secondary)
+                                            .truncate()
+                                            .child(item.subtitle.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.text_tertiary)
+                                            .truncate()
+                                            .child(meta),
+                                    ),
                             )
                             .child(
                                 div()
+                                    .id(SharedString::from(format!("disc-get-{}", item.id)))
+                                    .cursor_pointer()
+                                    .flex_shrink_0()
+                                    .px_4()
+                                    .py_2()
+                                    .rounded_full()
+                                    .bg(if busy { p.fill } else { p.accent })
                                     .text_xs()
-                                    .text_color(p.text_tertiary)
-                                    .child(meta),
+                                    .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                    .text_color(if busy { p.text_secondary } else { rgb(0xFFFFFF).into() })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.download_discover_item(item_clone.clone(), cx);
+                                    }))
+                                    .child(if busy { "Adding…" } else { "Get" }),
                             ),
                     )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("disc-get-{}", item.id)))
-                            .cursor_pointer()
-                            .flex_shrink_0()
-                            .px_4()
-                            .py_2()
-                            .rounded_full()
-                            .bg(if busy { p.fill } else { p.accent })
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::EXTRA_BOLD)
-                            .text_color(if busy { p.text_secondary } else { rgb(0xFFFFFF).into() })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.download_discover_item(item_clone.clone(), cx);
-                            }))
-                            .child(if busy { "Adding…" } else { "Get" }),
-                    ),
+                    .when(expanded, |d| {
+                        d.child(
+                            div()
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(p.hairline)
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_secondary)
+                                        .child(item.full_description.clone()),
+                                )
+                                .when_some(item.info_hash.clone(), |c, hash| {
+                                    c.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.text_tertiary)
+                                            .child(format!("InfoHash: {hash}")),
+                                    )
+                                }),
+                        )
+                    }),
             );
         }
+
+        let summary_heading = if showing_curated {
+            "Featured Open-Source, LLMs & ISOs".to_string()
+        } else {
+            format!(
+                "{} Academic + {} Archive matches ({} shown)",
+                self.discover_academic_matches,
+                self.discover_archive_total,
+                self.discover_shown.len()
+            )
+        };
+        let can_load_more = !showing_curated
+            && self.discover_archive_loaded < self.discover_archive_total
+            && self.discover_archive_total > 0;
 
         div()
             .flex()
@@ -1080,7 +1327,7 @@ impl DesktopApp {
                 div()
                     .text_sm()
                     .text_color(p.text_secondary)
-                    .child("Search legal public-domain & open-source torrents via Internet Archive and download straight into RawTorrent (no browser redirects)."),
+                    .child("Search the full Academic Torrents catalog (LLMs, datasets, papers) + Internet Archive (books, movies, audio, software) with live BEP-15 UDP peer health checks and Wilson-score ranking — zero result caps."),
             )
             .child(
                 div()
@@ -1132,6 +1379,10 @@ impl DesktopApp {
                                     this.discover_query.clear();
                                     this.discover_cursor = 0;
                                     this.discover_shown.clear();
+                                    this.discover_academic_matches = 0;
+                                    this.discover_archive_total = 0;
+                                    this.discover_archive_loaded = 0;
+                                    this.discover_expanded_id = None;
                                     this.discover_error = None;
                                     this.discover_focus.focus(window, cx);
                                     cx.notify();
@@ -1159,6 +1410,7 @@ impl DesktopApp {
                     ),
             )
             .child(cat_row)
+            .child(sort_row)
             .when_some(self.discover_error.clone(), |d, err| {
                 d.child(
                     div()
@@ -1177,13 +1429,37 @@ impl DesktopApp {
                     .text_lg()
                     .font_weight(gpui::FontWeight::EXTRA_BOLD)
                     .text_color(p.text)
-                    .child(if showing_curated {
-                        "Featured Open-Source"
-                    } else {
-                        "Internet Archive Results"
-                    }),
+                    .child(summary_heading),
             )
             .child(list)
+            .when(can_load_more, |d| {
+                let remaining = self.discover_archive_total.saturating_sub(self.discover_archive_loaded);
+                d.child(
+                    div()
+                        .id("discover-load-more")
+                        .cursor_pointer()
+                        .w_full()
+                        .py_3()
+                        .rounded_xl()
+                        .bg(p.card)
+                        .border_1()
+                        .border_color(p.hairline)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                        .text_color(p.accent)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.load_more_discover(cx);
+                        }))
+                        .child(if self.discover_loading_more {
+                            "Loading next 100 results…".to_string()
+                        } else {
+                            format!("Load More Results ({remaining} more available)")
+                        }),
+                )
+            })
     }
 
     fn handle_magnet_key(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
