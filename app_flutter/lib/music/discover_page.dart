@@ -160,12 +160,12 @@ class _AcademicEntry {
 
 const _curatedCatalog = <DiscoverItem>[
   DiscoverItem(
-    id: 'ubuntu-24.04.2-desktop-amd64.iso',
-    title: 'Ubuntu 24.04.2 LTS Desktop',
+    id: 'ubuntu-24.04.4-desktop-amd64.iso',
+    title: 'Ubuntu 24.04.4 LTS Desktop',
     subtitle: 'Official Canonical Linux ISO (amd64) · High-speed swarm',
-    fullDescription: 'Official Ubuntu 24.04.2 LTS Desktop 64-bit ISO hosted directly by Canonical.',
+    fullDescription: 'Official Ubuntu 24.04.4 LTS Desktop 64-bit ISO hosted directly by Canonical.',
     category: 'Linux ISOs',
-    torrentUrl: 'https://releases.ubuntu.com/24.04.2/ubuntu-24.04.2-desktop-amd64.iso.torrent',
+    torrentUrl: 'https://releases.ubuntu.com/24.04/ubuntu-24.04.4-desktop-amd64.iso.torrent',
     creator: 'Canonical',
     year: '2025',
     health: HealthStatus.webSeed,
@@ -175,12 +175,12 @@ const _curatedCatalog = <DiscoverItem>[
     source: 'Official',
   ),
   DiscoverItem(
-    id: 'debian-12.9.0-amd64-netinst.iso',
-    title: 'Debian 12.9 Netinst',
+    id: 'debian-13.8.0-amd64-netinst.iso',
+    title: 'Debian 13.8 Netinst',
     subtitle: 'Official Debian stable Linux installer (amd64)',
-    fullDescription: 'Official minimal network installer for Debian 12.9 Bookworm.',
+    fullDescription: 'Official minimal network installer for Debian 13.8 Trixie.',
     category: 'Linux ISOs',
-    torrentUrl: 'https://cdimage.debian.org/debian-cd/current/amd64/bt-cd/debian-12.9.0-amd64-netinst.iso.torrent',
+    torrentUrl: 'https://cdimage.debian.org/debian-cd/current/amd64/bt-cd/debian-13.8.0-amd64-netinst.iso.torrent',
     creator: 'Debian Project',
     year: '2025',
     health: HealthStatus.webSeed,

@@ -1,6 +1,6 @@
 [package]
 name = "rawtorrent_core"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 description = "UI-agnostic high-speed BitTorrent engine core for RawTorrent (Android, macOS, Windows)"
 license = "MIT"

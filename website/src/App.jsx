@@ -2,11 +2,11 @@ import React, { useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { ArrowRight, Download, Github, Rocket } from 'lucide-react';
 import {
-  APP_VERSION,
   PORTFOLIO_URL,
   REPO_URL,
   TRUST_PILLARS,
 } from './data/release';
+import { useLatestRelease } from './data/useLatestRelease';
 import HeroAppStage from './components/HeroAppStage';
 import P2pDiagram from './components/P2pDiagram';
 import InstallStepVisuals from './components/InstallStepVisuals';
@@ -30,6 +30,7 @@ export default function App() {
   const [activePlatform, setActivePlatform] = useState('macos');
   const [logoClicks, setLogoClicks] = useState(0);
   const [turboToast, setTurboToast] = useState(false);
+  const latestRelease = useLatestRelease();
 
   const handleLogoClick = (e) => {
     e.preventDefault();
@@ -80,7 +81,7 @@ export default function App() {
             />
             <span className="font-extrabold tracking-tight text-[15px]">RawTorrent</span>
             <span className="font-mono text-[11px] text-[#FF6B4A] bg-crimson/10 border border-crimson/30 px-2 py-0.5 rounded-full">
-              {APP_VERSION}
+              {latestRelease.version}
             </span>
           </a>
 
@@ -308,7 +309,7 @@ export default function App() {
           <div className="max-w-2xl mb-8">
             <div className="inline-flex items-center gap-2 text-[11px] font-mono uppercase tracking-[0.16em] text-mint mb-2.5">
               <span className="w-1.5 h-1.5 rounded-full bg-mint" />
-              All Platforms · {APP_VERSION}
+              All Platforms · {latestRelease.version}
             </div>
             <h2 className="text-3xl sm:text-4xl font-extrabold tracking-[-0.025em] leading-[1.12]">
               Download for every device.
@@ -317,6 +318,7 @@ export default function App() {
           <DownloadsHub
             activePlatform={activePlatform}
             onSelect={setActivePlatform}
+            platforms={latestRelease.platforms}
           />
         </motion.section>
 

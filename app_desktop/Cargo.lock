@@ -5080,7 +5080,7 @@ dependencies = [
 
 [[package]]
 name = "rawtorrent-desktop"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "embed-resource",
  "gpui",
@@ -5098,7 +5098,7 @@ dependencies = [
 
 [[package]]
 name = "rawtorrent_core"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "jni",

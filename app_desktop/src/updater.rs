@@ -266,7 +266,34 @@ pub async fn check_for_update() -> Option<UpdateInfo> {
     })
 }
 
-async fn download_bounded(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, String> {
+#[derive(Clone, Debug)]
+pub struct UpdateProgress {
+    pub stage: &'static str, // "connecting" | "downloading" | "verifying" | "installing" | "done" | "error"
+    pub message: String,
+    pub bytes_downloaded: u64,
+    pub total_bytes: u64,
+    pub speed_mbps: f64,
+    pub sha_prefix: String,
+}
+
+impl Default for UpdateProgress {
+    fn default() -> Self {
+        Self {
+            stage: "connecting",
+            message: "Connecting to GitHub Releases…".into(),
+            bytes_downloaded: 0,
+            total_bytes: 0,
+            speed_mbps: 0.0,
+            sha_prefix: String::new(),
+        }
+    }
+}
+
+async fn download_bounded(
+    client: &reqwest::Client,
+    url: &str,
+    progress: Option<&std::sync::Arc<std::sync::Mutex<UpdateProgress>>>,
+) -> Result<Vec<u8>, String> {
     validate_download_url(url)?;
     let mut resp = client
         .get(url)
@@ -276,16 +303,13 @@ async fn download_bounded(client: &reqwest::Client, url: &str) -> Result<Vec<u8>
     if !resp.status().is_success() {
         return Err(format!("Update server returned HTTP {}.", resp.status()));
     }
-    if let Some(cl) = resp.content_length() {
-        if cl as usize > MAX_BINARY_BYTES {
-            return Err("Update exceeds safety size cap (120 MB).".into());
-        }
+    let total = resp.content_length().unwrap_or(0);
+    if total as usize > MAX_BINARY_BYTES {
+        return Err("Update exceeds safety size cap (120 MB).".into());
     }
-    let mut out = Vec::with_capacity(
-        resp.content_length()
-            .unwrap_or(16 * 1024 * 1024)
-            .min(MAX_BINARY_BYTES as u64) as usize,
-    );
+    let mut out = Vec::with_capacity(total.min(MAX_BINARY_BYTES as u64) as usize);
+    let started = std::time::Instant::now();
+    let mut last_push = started - Duration::from_secs(1);
     while let Some(chunk) = resp
         .chunk()
         .await
@@ -295,13 +319,49 @@ async fn download_bounded(client: &reqwest::Client, url: &str) -> Result<Vec<u8>
             return Err("Update exceeded safety size cap (120 MB).".into());
         }
         out.extend_from_slice(&chunk);
+        if let Some(slot) = progress {
+            if last_push.elapsed() >= Duration::from_millis(80) || (total > 0 && out.len() as u64 >= total) {
+                last_push = std::time::Instant::now();
+                let secs = started.elapsed().as_secs_f64().max(0.05);
+                let speed = (out.len() as f64 / (1024.0 * 1024.0)) / secs;
+                if let Ok(mut g) = slot.lock() {
+                    g.stage = "downloading";
+                    g.bytes_downloaded = out.len() as u64;
+                    g.total_bytes = total;
+                    g.speed_mbps = speed;
+                    g.message = if total > 0 {
+                        format!(
+                            "Downloading update ({:.1} / {:.1} MB)…",
+                            out.len() as f64 / (1024.0 * 1024.0),
+                            total as f64 / (1024.0 * 1024.0),
+                        )
+                    } else {
+                        format!("Downloading update ({:.1} MB)…", out.len() as f64 / (1024.0 * 1024.0))
+                    };
+                }
+            }
+        }
     }
     Ok(out)
 }
 
 /// Downloads, cryptographically verifies (SHA-256 + magic bytes), and atomically installs
 /// the update in-app with zero browser/Finder redirect and automatic `.bak` rollback.
-pub async fn download_and_install(info: UpdateInfo) -> Result<UpdateResult, String> {
+pub async fn download_and_install_with_progress(
+    info: UpdateInfo,
+    progress: std::sync::Arc<std::sync::Mutex<UpdateProgress>>,
+) -> Result<UpdateResult, String> {
+    let set_stage = |stage: &'static str, msg: &str, sha_prefix: Option<&str>| {
+        if let Ok(mut g) = progress.lock() {
+            g.stage = stage;
+            g.message = msg.to_string();
+            if let Some(s) = sha_prefix {
+                g.sha_prefix = s.to_string();
+            }
+        }
+    };
+
+    set_stage("connecting", "Validating HTTPS release host…", None);
     validate_download_url(&info.download_url)?;
     validate_download_url(&info.sha256_url)?;
     let _safe_name = sanitize_filename(&info.asset_name)?;
@@ -313,6 +373,7 @@ pub async fn download_and_install(info: UpdateInfo) -> Result<UpdateResult, Stri
         .map_err(|e| format!("Updater HTTP init failed: {e}"))?;
 
     // 1. Fetch & parse authoritative SHA-256 checksum first.
+    set_stage("connecting", "Fetching SHA-256 checksum manifest…", None);
     let sha_resp = client
         .get(&info.sha256_url)
         .send()
@@ -329,28 +390,33 @@ pub async fn download_and_install(info: UpdateInfo) -> Result<UpdateResult, Stri
         .await
         .map_err(|e| format!("Could not read checksum file: {e}"))?;
     let expected_sha = parse_sha256_text(&sha_text)?;
+    let sha_short = expected_sha.chars().take(12).collect::<String>();
+    set_stage("downloading", "Starting update download…", Some(&sha_short));
 
-    // 2. Download binary with hard size limit.
-    let bytes = download_bounded(&client, &info.download_url).await?;
+    // 2. Download binary with hard size limit and live byte progress.
+    let bytes = download_bounded(&client, &info.download_url, Some(&progress)).await?;
 
     // 3. Verify magic bytes, bounds, and SHA-256 BEFORE touching disk install.
+    set_stage("verifying", "Checking package integrity & SHA-256…", Some(&sha_short));
     verify_magic_bytes(&bytes, cfg!(target_os = "windows"))?;
     verify_sha256(&bytes, &expected_sha)?;
 
+    set_stage("installing", "Installing verified bundle safely…", Some(&sha_short));
+
     #[cfg(target_os = "windows")]
-    {
-        install_windows(&info.version, &bytes)
-    }
+    let res = install_windows(&info.version, &bytes);
 
     #[cfg(target_os = "macos")]
-    {
-        install_macos(&info.version, &bytes)
-    }
+    let res = install_macos(&info.version, &bytes);
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        Err("In-app auto-update is not supported on this OS.".into())
+    let res: Result<UpdateResult, String> = Err("In-app auto-update is not supported on this OS.".into());
+
+    match &res {
+        Ok(_) => set_stage("done", "Update ready — relaunching RawTorrent…", Some(&sha_short)),
+        Err(e) => set_stage("error", e, Some(&sha_short)),
     }
+    res
 }
 
 #[cfg(target_os = "windows")]

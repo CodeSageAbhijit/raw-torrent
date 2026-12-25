@@ -145,6 +145,8 @@ struct DesktopApp {
     files_loaded_for: Option<usize>,
     available_update: Arc<Mutex<Option<updater::UpdateInfo>>>,
     update_downloading: bool,
+    update_modal_open: bool,
+    update_progress: Arc<Mutex<updater::UpdateProgress>>,
     update_error: Option<String>,
     update_result: Arc<Mutex<Option<Result<String, String>>>>,
 }
@@ -212,11 +214,13 @@ impl DesktopApp {
         // - 1000ms in UI Off Mode (minimal rendering)
         cx.spawn(async move |this, cx| {
             loop {
-                let (is_ui_off, page, movie_playing) = this
-                    .read_with(cx, |v, _| (v.ui_off, v.page, v.movie_playing))
-                    .unwrap_or((false, Page::Home, false));
+                let (is_ui_off, page, movie_playing, upd_open) = this
+                    .read_with(cx, |v, _| (v.ui_off, v.page, v.movie_playing, v.update_modal_open))
+                    .unwrap_or((false, Page::Home, false, false));
                 let sleep_ms = if is_ui_off {
                     1000
+                } else if upd_open {
+                    60
                 } else if page == Page::Live {
                     25
                 } else if page == Page::Learn && movie_playing {
@@ -326,6 +330,8 @@ impl DesktopApp {
             files_loaded_for: None,
             available_update,
             update_downloading: false,
+            update_modal_open: false,
+            update_progress: Arc::new(Mutex::new(updater::UpdateProgress::default())),
             update_error: None,
             update_result: Arc::new(Mutex::new(None)),
         }
@@ -5105,7 +5111,7 @@ impl Render for DesktopApp {
                                                             .font_weight(gpui::FontWeight::BOLD)
                                                             .text_color(p.text)
                                                             .child(format!(
-                                                                "Update {upd_ver} is available · SHA-256 verified in-app"
+                                                                "Update {upd_ver} is available · Verified on install"
                                                             )),
                                                     )
                                                     .when_some(upd_err, |c, err| {
@@ -5130,20 +5136,27 @@ impl Render for DesktopApp {
                                                     .text_color(rgb(0xFFFFFF))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         if this.update_downloading {
+                                                            this.update_modal_open = true;
+                                                            cx.notify();
                                                             return;
                                                         }
                                                         this.update_downloading = true;
+                                                        this.update_modal_open = true;
                                                         this.update_error = None;
+                                                        if let Ok(mut g) = this.update_progress.lock() {
+                                                            *g = updater::UpdateProgress::default();
+                                                        }
                                                         let res_slot = this.update_result.clone();
+                                                        let prog_slot = this.update_progress.clone();
                                                         let info = upd.clone();
                                                         this.rt.spawn(async move {
-                                                            match updater::download_and_install(info).await {
+                                                            match updater::download_and_install_with_progress(info, prog_slot).await {
                                                                 Ok(updater::UpdateResult::HandingOff(m))
                                                                 | Ok(updater::UpdateResult::Restarting(m)) => {
                                                                     if let Ok(mut t) = res_slot.lock() {
                                                                         *t = Some(Ok(m));
                                                                     }
-                                                                    tokio::time::sleep(Duration::from_millis(500)).await;
+                                                                    tokio::time::sleep(Duration::from_millis(600)).await;
                                                                     std::process::exit(0);
                                                                 }
                                                                 Err(e) => {
@@ -5166,6 +5179,340 @@ impl Render for DesktopApp {
             )
             .when(self.show_add_modal, |d| {
                 d.child(self.render_add_modal(p, window, cx))
+            })
+            .when(self.update_modal_open, |d| {
+                let upd_info = self.available_update.lock().ok().and_then(|g| g.clone());
+                let upd_ver = upd_info
+                    .as_ref()
+                    .map(|u| u.version.clone())
+                    .unwrap_or_else(|| "latest".to_string());
+                let prog = self
+                    .update_progress
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                let has_err = self.update_error.is_some() || prog.stage == "error";
+                let err_msg = self
+                    .update_error
+                    .clone()
+                    .unwrap_or_else(|| prog.message.clone());
+                let rank: i32 = match prog.stage {
+                    "connecting" => 0,
+                    "downloading" => 1,
+                    "verifying" => 2,
+                    "installing" => 3,
+                    "done" => 4,
+                    _ => -1,
+                };
+                let frac = if prog.total_bytes > 0 {
+                    (prog.bytes_downloaded as f32 / prog.total_bytes as f32).clamp(0.0, 1.0)
+                } else if rank >= 2 {
+                    1.0
+                } else if rank == 0 {
+                    0.18
+                } else {
+                    0.0
+                };
+                let pct = (frac * 100.0).round() as i32;
+                let pulse = 0.5 + 0.5 * (self.phase * 1.4).sin();
+                let tips = [
+                    "Tip: Use UI Off Mode when downloading large files to cut rendering overhead.",
+                    "Tip: You can pick individual sub-files from any multi-file torrent.",
+                    "Tip: Every update is checked against its SHA-256 checksum before replacing the app.",
+                    "Tip: Keep Waiting lets you snooze stall warnings on rare 1-seeder swarms.",
+                ];
+                let tip_idx = ((self.phase * 0.25) as usize) % tips.len();
+                let stages = [
+                    "Connect & fetch checksum",
+                    "Download verified package",
+                    "Verify SHA-256 & integrity",
+                    "Install & relaunch app",
+                ];
+                let mut stage_list = div()
+                    .p_3()
+                    .rounded_xl()
+                    .bg(p.grouped_bg)
+                    .flex()
+                    .flex_col()
+                    .gap_2();
+                for (i, label) in stages.iter().enumerate() {
+                    let i32_i = i as i32;
+                    let done_step = rank > i32_i;
+                    let active_step = rank == i32_i && !has_err;
+                    stage_list = stage_list.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2p5()
+                            .child(
+                                div()
+                                    .size(px(18.))
+                                    .rounded_full()
+                                    .bg(if done_step {
+                                        p.green
+                                    } else if active_step {
+                                        p.accent
+                                    } else {
+                                        p.fill
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .child(if done_step {
+                                        "✓"
+                                    } else if active_step {
+                                        "•"
+                                    } else {
+                                        ""
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(if active_step {
+                                        gpui::FontWeight::BOLD
+                                    } else {
+                                        gpui::FontWeight::MEDIUM
+                                    })
+                                    .text_color(if rank >= i32_i {
+                                        p.text
+                                    } else {
+                                        p.text_tertiary
+                                    })
+                                    .child(*label),
+                            ),
+                    );
+                }
+
+                d.child(
+                    div()
+                        .id("update-modal-backdrop")
+                        .occlude()
+                        .absolute()
+                        .inset_0()
+                        .bg(rgba(0x000000AA))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .p_6()
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .id("update-modal-card")
+                                .w_full()
+                                .max_w(px(460.))
+                                .p_6()
+                                .rounded_2xl()
+                                .bg(p.card_elevated)
+                                .border_1()
+                                .border_color(if has_err { p.accent } else { p.hairline })
+                                .shadow_lg()
+                                .flex()
+                                .flex_col()
+                                .gap_4()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_3()
+                                        .child(
+                                            div()
+                                                .size(px(44. + 4. * pulse))
+                                                .flex_shrink_0()
+                                                .rounded_full()
+                                                .bg(if has_err {
+                                                    p.accent
+                                                } else if prog.stage == "done" {
+                                                    p.green
+                                                } else {
+                                                    p.accent
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_base()
+                                                .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                                .text_color(rgb(0xFFFFFF))
+                                                .child(if has_err {
+                                                    "!"
+                                                } else if prog.stage == "done" {
+                                                    "✓"
+                                                } else {
+                                                    "↓"
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .flex()
+                                                .flex_col()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_base()
+                                                        .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                                        .text_color(p.text)
+                                                        .child(if has_err {
+                                                            "Update Paused".to_string()
+                                                        } else if prog.stage == "done" {
+                                                            "Update Ready!".to_string()
+                                                        } else {
+                                                            format!("Updating to {upd_ver}")
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(if has_err {
+                                                            p.accent
+                                                        } else {
+                                                            p.text_secondary
+                                                        })
+                                                        .child(if has_err {
+                                                            err_msg
+                                                        } else {
+                                                            prog.message.clone()
+                                                        }),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .h(px(8.))
+                                                .rounded_full()
+                                                .bg(p.fill)
+                                                .overflow_hidden()
+                                                .child(
+                                                    div()
+                                                        .h_full()
+                                                        .w(gpui::relative(frac))
+                                                        .rounded_full()
+                                                        .bg(if prog.stage == "done" {
+                                                            p.green
+                                                        } else {
+                                                            p.accent
+                                                        }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .text_xs()
+                                                .text_color(p.text_secondary)
+                                                .child(if prog.total_bytes > 0 {
+                                                    format!(
+                                                        "{} / {}",
+                                                        fmt_size(prog.bytes_downloaded),
+                                                        fmt_size(prog.total_bytes)
+                                                    )
+                                                } else if !prog.sha_prefix.is_empty() {
+                                                    format!("SHA-256: {}…", prog.sha_prefix)
+                                                } else {
+                                                    "Preparing…".to_string()
+                                                })
+                                                .child(if prog.speed_mbps > 0.05 && prog.stage == "downloading" {
+                                                    format!("{:.1} MB/s · {pct}%", prog.speed_mbps)
+                                                } else {
+                                                    format!("{pct}%")
+                                                }),
+                                        ),
+                                )
+                                .child(stage_list)
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_secondary)
+                                        .child(tips[tip_idx]),
+                                )
+                                .when(has_err || prog.stage == "done", |c| {
+                                    let retry_info = upd_info.clone();
+                                    c.child(
+                                        div()
+                                            .flex()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .id("upd-modal-close")
+                                                    .flex_1()
+                                                    .cursor_pointer()
+                                                    .h(px(38.))
+                                                    .rounded_xl()
+                                                    .bg(p.fill)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(p.text)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.update_modal_open = false;
+                                                        cx.notify();
+                                                    }))
+                                                    .child("Close"),
+                                            )
+                                            .when(has_err && retry_info.is_some(), |r| {
+                                                let rinfo = retry_info.unwrap();
+                                                r.child(
+                                                    div()
+                                                        .id("upd-modal-retry")
+                                                        .flex_1()
+                                                        .cursor_pointer()
+                                                        .h(px(38.))
+                                                        .rounded_xl()
+                                                        .bg(p.accent)
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_xs()
+                                                        .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                                        .text_color(rgb(0xFFFFFF))
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.update_downloading = true;
+                                                            this.update_error = None;
+                                                            if let Ok(mut g) = this.update_progress.lock() {
+                                                                *g = updater::UpdateProgress::default();
+                                                            }
+                                                            let res_slot = this.update_result.clone();
+                                                            let prog_slot = this.update_progress.clone();
+                                                            let info = rinfo.clone();
+                                                            this.rt.spawn(async move {
+                                                                match updater::download_and_install_with_progress(info, prog_slot).await {
+                                                                    Ok(updater::UpdateResult::HandingOff(m))
+                                                                    | Ok(updater::UpdateResult::Restarting(m)) => {
+                                                                        if let Ok(mut t) = res_slot.lock() {
+                                                                            *t = Some(Ok(m));
+                                                                        }
+                                                                        tokio::time::sleep(Duration::from_millis(600)).await;
+                                                                        std::process::exit(0);
+                                                                    }
+                                                                    Err(e) => {
+                                                                        if let Ok(mut t) = res_slot.lock() {
+                                                                            *t = Some(Err(e));
+                                                                        }
+                                                                    }
+                                                                }
+                                                            });
+                                                            cx.notify();
+                                                        }))
+                                                        .child("Retry Update"),
+                                                )
+                                            }),
+                                    )
+                                }),
+                        ),
+                )
             })
             .when_some(self.file_picker_modal.clone(), |d, (_tid, tname, files, sel)| {
                 let all_idx: Vec<usize> = files.iter().map(|f| f.index).collect();

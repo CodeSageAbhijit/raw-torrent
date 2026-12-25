@@ -86,7 +86,7 @@ class MainActivity : FlutterActivity() {
                 val ok = NativeEngine.ensureInitialized(applicationContext, turboMode = AppPrefs.load(applicationContext).profile == 3)
                 val info = mapOf(
                     "ok" to ok,
-                    "version" to (if (ok) runCatching { NativeEngine.nativeVersion() }.getOrDefault("0.2.2") else "0.2.2"),
+                    "version" to (if (ok) runCatching { NativeEngine.nativeVersion() }.getOrDefault("0.2.3") else "0.2.3"),
                     "error" to (if (ok) "" else runCatching { NativeEngine.nativeLastError() }.getOrDefault("Engine failed to start")),
                     "ramGiB" to NativeEngine.detectedRamGiB(applicationContext),
                     "downloadPath" to NativeEngine.getDownloadPath(applicationContext),
@@ -480,6 +480,27 @@ class MainActivity : FlutterActivity() {
         return token
     }
 
+    private fun emitUpdateProgress(
+        stage: String,
+        message: String,
+        bytesDownloaded: Long = 0L,
+        totalBytes: Long = 0L,
+        speedMbps: Double = 0.0,
+        shaPrefix: String = "",
+    ) {
+        val payload = mapOf(
+            "stage" to stage,
+            "message" to message,
+            "bytesDownloaded" to bytesDownloaded,
+            "totalBytes" to totalBytes,
+            "speedMbps" to speedMbps,
+            "shaPrefix" to shaPrefix,
+        )
+        runOnUiThread {
+            runCatching { channel?.invokeMethod("onUpdateProgress", payload) }
+        }
+    }
+
     private suspend fun performInAppApkUpdate(apkUrl: String, shaUrl: String): Map<String, Any> {
         val updatesDir = File(cacheDir, "updates").apply { mkdirs() }
         val partFile = File(updatesDir, "rawtorrent-update.apk.part")
@@ -493,12 +514,14 @@ class MainActivity : FlutterActivity() {
             }
 
             // 1. Fetch & parse authoritative SHA-256 checksum first.
+            emitUpdateProgress("connecting", "Fetching SHA-256 checksum manifest…")
             val shaConn = openValidatedConnection(shaUrl)
             val expectedSha = try {
                 shaConn.inputStream.bufferedReader().use { parseSha256Hex(it.readText()) }
             } finally {
                 shaConn.disconnect()
             }
+            val shaShort = expectedSha.take(12)
 
             // 2. Reuse already-verified finalFile on permission retry so we don't re-download 120 MB.
             val cachedMatches = finalFile.exists() &&
@@ -518,14 +541,17 @@ class MainActivity : FlutterActivity() {
 
             if (!cachedMatches) {
                 partFile.delete()
+                emitUpdateProgress("downloading", "Starting APK download…", shaPrefix = shaShort)
                 val apkConn = openValidatedConnection(apkUrl)
                 val md = MessageDigest.getInstance("SHA-256")
                 var total = 0L
                 val magic = ByteArray(4)
                 var magicRead = 0
+                val expectedLen = apkConn.contentLengthLong.coerceAtLeast(0L)
+                val startedAt = System.currentTimeMillis()
+                var lastEmit = 0L
                 try {
-                    val cl = apkConn.contentLengthLong
-                    if (cl > MAX_UPDATE_BYTES) {
+                    if (expectedLen > MAX_UPDATE_BYTES) {
                         error("APK exceeds safety limit (120 MB).")
                     }
                     apkConn.inputStream.use { input ->
@@ -545,6 +571,20 @@ class MainActivity : FlutterActivity() {
                                 }
                                 md.update(buf, 0, n)
                                 output.write(buf, 0, n)
+                                val now = System.currentTimeMillis()
+                                if (now - lastEmit >= 90L || (expectedLen > 0L && total >= expectedLen)) {
+                                    lastEmit = now
+                                    val secs = ((now - startedAt).coerceAtLeast(50L)) / 1000.0
+                                    val speed = (total / (1024.0 * 1024.0)) / secs
+                                    emitUpdateProgress(
+                                        stage = "downloading",
+                                        message = "Downloading verified APK…",
+                                        bytesDownloaded = total,
+                                        totalBytes = expectedLen,
+                                        speedMbps = speed,
+                                        shaPrefix = shaShort,
+                                    )
+                                }
                             }
                         }
                     }
@@ -553,6 +593,7 @@ class MainActivity : FlutterActivity() {
                 }
 
                 // 3. Verify size bounds, ZIP/APK magic bytes (PK\x03\x04), and SHA-256 digest.
+                emitUpdateProgress("verifying", "Verifying SHA-256 signature & ZIP magic bytes…", total, expectedLen.coerceAtLeast(total), shaPrefix = shaShort)
                 if (total < MIN_UPDATE_BYTES) {
                     partFile.delete()
                     return mapOf("ok" to false, "error" to "Downloaded APK is incomplete (${total / 1024} KB).")
@@ -576,6 +617,8 @@ class MainActivity : FlutterActivity() {
                     partFile.copyTo(finalFile, overwrite = true)
                     partFile.delete()
                 }
+            } else {
+                emitUpdateProgress("verifying", "Reusing verified APK from cache…", finalFile.length(), finalFile.length(), shaPrefix = shaShort)
             }
 
             // 5. Handle Android 8+ "Install unknown apps" permission cleanly.
@@ -593,6 +636,7 @@ class MainActivity : FlutterActivity() {
             }
 
             // 6. Launch native Android Package Installer directly via FileProvider (zero browser redirect!).
+            emitUpdateProgress("installing", "Opening Android package installer…", finalFile.length(), finalFile.length(), shaPrefix = shaShort)
             val apkUri = FileProvider.getUriForFile(this, "$packageName.fileprovider", finalFile)
             val installIntent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(apkUri, "application/vnd.android.package-archive")
@@ -602,12 +646,15 @@ class MainActivity : FlutterActivity() {
                 runCatching { startActivity(installIntent) }.exceptionOrNull()
             }
             if (launchErr != null) {
+                emitUpdateProgress("error", "Could not open installer", shaPrefix = shaShort)
                 mapOf("ok" to false, "error" to "Could not open Android installer: ${launchErr.message ?: "unknown error"}")
             } else {
+                emitUpdateProgress("done", "Verified APK ready — Android installer opened!", finalFile.length(), finalFile.length(), shaPrefix = shaShort)
                 mapOf("ok" to true, "message" to "Verified APK ready — opening Android installer…")
             }
         } catch (t: Throwable) {
             runCatching { partFile.delete() }
+            emitUpdateProgress("error", t.message ?: "Update failed safely.")
             mapOf("ok" to false, "error" to (t.message ?: "Update failed safely."))
         }
     }

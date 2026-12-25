@@ -12,14 +12,16 @@ const ALLOWED_SCHEMES: &[&str] = &["udp", "http", "https"];
 /// Default fast public trackers (UDP-first for lowest announce latency).
 pub fn curated_default_trackers() -> Vec<String> {
     vec![
-        "udp://tracker.opentrackr.org:1337/announce",
-        "udp://open.stealth.si:80/announce",
         "udp://tracker.torrent.eu.org:451/announce",
-        "udp://explodie.org:6969/announce",
-        "udp://exodus.desync.com:6969/announce",
-        "udp://tracker.cyberia.is:6969/announce",
-        "udp://tracker.tiny-vps.com:6969/announce",
+        "udp://tracker-udp.gbitt.info:80/announce",
+        "udp://open.stealth.si:80/announce",
+        "udp://tracker.opentrackr.org:1337/announce",
         "udp://open.demonii.com:1337/announce",
+        "udp://tracker.dler.org:6969/announce",
+        "udp://exodus.desync.com:6969/announce",
+        "udp://tracker.internetwarriors.net:1337/announce",
+        "udp://explodie.org:6969/announce",
+        "udp://open.tracker.cl:1337/announce",
         "http://tracker.opentrackr.org:1337/announce",
         "https://tracker.opentrackr.org:443/announce",
     ]

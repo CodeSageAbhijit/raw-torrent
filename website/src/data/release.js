@@ -1,7 +1,7 @@
 export const REPO_URL = 'https://github.com/CodeSageAbhijit/raw-torrent';
 export const RELEASES_URL = `${REPO_URL}/releases`;
 export const PORTFOLIO_URL = 'https://abhijit-kad.dev';
-export const APP_VERSION = 'v0.2.2';
+export const APP_VERSION = 'v0.2.3';
 
 export const TRUST_PILLARS = [
   {

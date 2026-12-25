@@ -13,6 +13,7 @@ import 'music/now_downloading_sheet.dart';
 import 'music/protocol_movie_sheet.dart';
 import 'music/queue_page.dart';
 import 'music/settings_page.dart';
+import 'music/update_progress_sheet.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -62,17 +63,26 @@ class _RawTorrentMusicAppState extends State<RawTorrentMusicApp> {
   SessionModel? _deleteTarget;
   final Map<int, DateTime> _stallSnoozedUntil = {};
 
-  String _version = '0.2.2';
+  String _version = '0.2.3';
   String _downloadPath = '';
   double _ramGiB = 6.0;
   UpdateInfo? _availableUpdate;
   bool _updateBusy = false;
+  bool _updateSheetOpen = false;
+  UpdateProgress _updateProgress = const UpdateProgress();
   String? _updateError;
 
   @override
   void initState() {
     super.initState();
     EngineBridge.setMagnetListener(_addMagnet);
+    EngineBridge.setUpdateProgressListener((prog) {
+      if (mounted) {
+        setState(() {
+          _updateProgress = prog;
+        });
+      }
+    });
     _boot();
   }
 
@@ -95,7 +105,7 @@ class _RawTorrentMusicAppState extends State<RawTorrentMusicApp> {
       if (mounted) {
         setState(() {
           _engineReady = ok;
-          _version = (info['version'] as String?) ?? '0.2.2';
+          _version = (info['version'] as String?) ?? '0.2.3';
           _downloadPath = (info['downloadPath'] as String?) ?? '';
           _ramGiB = (info['ramGiB'] as num?)?.toDouble() ?? 6.0;
           final err = (info['error'] as String?) ?? '';
@@ -147,6 +157,11 @@ class _RawTorrentMusicAppState extends State<RawTorrentMusicApp> {
     _sfx('click');
     setState(() {
       _updateBusy = true;
+      _updateSheetOpen = true;
+      _updateProgress = const UpdateProgress(
+        stage: 'connecting',
+        message: 'Connecting to GitHub Releases…',
+      );
       _updateError = null;
     });
     final (ok, msg) = await EngineBridge.downloadAndInstallUpdate(upd.apkUrl, upd.sha256Url);
@@ -155,7 +170,7 @@ class _RawTorrentMusicAppState extends State<RawTorrentMusicApp> {
       _updateBusy = false;
       _updateError = ok ? null : msg;
     });
-    _toast(msg, error: !ok);
+    if (!ok) _toast(msg, error: true);
   }
 
   Future<void> _poll() async {
@@ -646,6 +661,22 @@ class _RawTorrentMusicAppState extends State<RawTorrentMusicApp> {
                     ),
                   ),
                 ),
+              ),
+            ),
+
+          if (_updateSheetOpen && _availableUpdate != null)
+            Positioned.fill(
+              child: UpdateProgressSheet(
+                version: _availableUpdate!.version,
+                progress: _updateProgress,
+                error: _updateError,
+                onRetry: _installUpdate,
+                onClose: () => setState(() {
+                  _updateSheetOpen = false;
+                  if (_updateProgress.stage == 'done') {
+                    _availableUpdate = null;
+                  }
+                }),
               ),
             ),
 

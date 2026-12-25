@@ -10,10 +10,10 @@ const ICONS = {
   android: Smartphone,
 };
 
-export default function DownloadsHub({ activePlatform, onSelect }) {
+export default function DownloadsHub({ activePlatform, onSelect, platforms = PLATFORMS }) {
   return (
     <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
-      {PLATFORMS.map((p) => {
+      {platforms.map((p) => {
         const Icon = ICONS[p.id];
         const selected = activePlatform === p.id;
         return (

@@ -297,13 +297,91 @@ impl RawTorrentEngine {
             trackers: global_trackers,
             peer_limit: Some(limits.max_peers_per_torrent),
             disable_local_service_discovery: !limits.enable_lsd,
-            client_name_and_version: Some("RawTorrent/0.1.0".to_string()),
+            client_name_and_version: Some(concat!("RawTorrent/", env!("CARGO_PKG_VERSION")).to_string()),
             ..Default::default()
         };
 
-        let session = Session::new_with_opts(config.download_dir.clone(), opts)
-            .await
-            .context("failed to initialize librqbit Session")?;
+        let session = match Session::new_with_opts(config.download_dir.clone(), opts).await {
+            Ok(s) => s,
+            Err(first_err) if config.listen_port != 0 && format!("{first_err:#}").to_lowercase().contains("address already in use") => {
+                tracing::warn!(
+                    port = config.listen_port,
+                    error = %format!("{first_err:#}"),
+                    "Preferred listen port busy — retrying on ephemeral port 0"
+                );
+                let retry_dht = if limits.enable_dht {
+                    let dht_file = config
+                        .db_path
+                        .parent()
+                        .map(|p| p.join("dht.json"))
+                        .unwrap_or_else(|| config.download_dir.join(".dht.json"));
+                    Some(DhtSessionConfig {
+                        bootstrap_addrs: None,
+                        port: None,
+                        persistence: Some(librqbit::dht::DhtPersistenceConfig {
+                            config_filename: Some(dht_file),
+                            dump_interval: Some(Duration::from_secs(60)),
+                        }),
+                    })
+                } else {
+                    None
+                };
+                let retry_opts = SessionOptions {
+                    dht: retry_dht,
+                    disable_trackers: false,
+                    fastresume: config.enable_fastresume,
+                    persistence: if config.enable_fastresume {
+                        let folder = config
+                            .db_path
+                            .parent()
+                            .map(|p| p.join("rqbit_state"))
+                            .unwrap_or_else(|| config.download_dir.join(".rqbit_state"));
+                        let _ = std::fs::create_dir_all(&folder);
+                        Some(SessionPersistenceConfig::Json {
+                            folder: Some(folder),
+                        })
+                    } else {
+                        None
+                    },
+                    listen: Some(ListenerOptions {
+                        mode: listener_mode,
+                        listen_addr: ([0, 0, 0, 0], 0).into(),
+                        enable_upnp_port_forwarding: limits.enable_upnp,
+                        ..Default::default()
+                    }),
+                    connect: Some(ConnectionOptions {
+                        enable_tcp: true,
+                        peer_opts: Some(PeerConnectionOptions {
+                            connect_timeout: Some(Duration::from_millis(limits.request_timeout_ms)),
+                            read_write_timeout: Some(Duration::from_millis(limits.request_timeout_ms)),
+                            max_request_window: Some(limits.max_pipeline_blocks as usize),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ratelimits,
+                    trackers: rank_trackers(
+                        {
+                            let mut p = curated_default_trackers();
+                            p.extend(config.extra_trackers.iter().cloned());
+                            p
+                        },
+                        &tracker_health,
+                    )
+                    .into_iter()
+                    .filter_map(|u| url::Url::parse(&u).ok())
+                    .collect(),
+                    peer_limit: Some(limits.max_peers_per_torrent),
+                    disable_local_service_discovery: !limits.enable_lsd,
+                    client_name_and_version: Some(concat!("RawTorrent/", env!("CARGO_PKG_VERSION")).to_string()),
+                    ..Default::default()
+                };
+                Session::new_with_opts(config.download_dir.clone(), retry_opts)
+                    .await
+                    .context("failed to initialize librqbit Session on fallback port 0")?
+            }
+            Err(err) => return Err(err).context("failed to initialize librqbit Session"),
+        };
 
         tracing::info!(
             download_dir = %config.download_dir.display(),

@@ -191,12 +191,12 @@ struct AcademicEntry {
 pub fn curated_catalog() -> Vec<DiscoverItem> {
     vec![
         DiscoverItem {
-            id: "ubuntu-24.04.2-desktop-amd64.iso".into(),
-            title: "Ubuntu 24.04.2 LTS Desktop".into(),
+            id: "ubuntu-24.04.4-desktop-amd64.iso".into(),
+            title: "Ubuntu 24.04.4 LTS Desktop".into(),
             subtitle: "Official Canonical Linux ISO (amd64) · High-speed swarm".into(),
-            full_description: "Official Ubuntu 24.04.2 LTS Desktop 64-bit ISO hosted directly by Canonical.".into(),
+            full_description: "Official Ubuntu 24.04.4 LTS Desktop 64-bit ISO hosted directly by Canonical.".into(),
             category: "Linux ISOs".into(),
-            torrent_url: "https://releases.ubuntu.com/24.04.2/ubuntu-24.04.2-desktop-amd64.iso.torrent".into(),
+            torrent_url: "https://releases.ubuntu.com/24.04/ubuntu-24.04.4-desktop-amd64.iso.torrent".into(),
             info_hash: None,
             thumbnail_url: None,
             creator: "Canonical".into(),
@@ -213,12 +213,12 @@ pub fn curated_catalog() -> Vec<DiscoverItem> {
             warnings: Vec::new(),
         },
         DiscoverItem {
-            id: "debian-12.9.0-amd64-netinst.iso".into(),
-            title: "Debian 12.9 Netinst".into(),
+            id: "debian-13.8.0-amd64-netinst.iso".into(),
+            title: "Debian 13.8 Netinst".into(),
             subtitle: "Official Debian stable Linux installer (amd64)".into(),
-            full_description: "Official minimal network installer for Debian 12.9 Bookworm.".into(),
+            full_description: "Official minimal network installer for Debian 13.8 Trixie.".into(),
             category: "Linux ISOs".into(),
-            torrent_url: "https://cdimage.debian.org/debian-cd/current/amd64/bt-cd/debian-12.9.0-amd64-netinst.iso.torrent".into(),
+            torrent_url: "https://cdimage.debian.org/debian-cd/current/amd64/bt-cd/debian-13.8.0-amd64-netinst.iso.torrent".into(),
             info_hash: None,
             thumbnail_url: None,
             creator: "Debian Project".into(),

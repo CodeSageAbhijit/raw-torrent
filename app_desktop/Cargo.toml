@@ -1,6 +1,6 @@
 [package]
 name = "rawtorrent-desktop"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 description = "Informative Apple-styled GPUI desktop app for macOS & Windows sharing rawtorrent_core"
 license = "MIT"

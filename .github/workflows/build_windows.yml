@@ -46,9 +46,9 @@ jobs:
       - name: Publish Windows build to public GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.2.2
-          name: RawTorrent v0.2.2
-          body: Native Rust v0.2.2 — stall & low-seeder warnings with snooze/remove/delete, Android UDP tracker scrape fix, Safe Search + promo-spam filter + word-boundary matching in Discover, JNI deadlock-free Arc locking, non-blocking desktop actions, modal scroll/occlude/Escape polish, and UI Off Mode 2-step delete confirmation.
+          tag_name: v0.2.3
+          name: RawTorrent v0.2.3
+          body: Native Rust v0.2.3 — animated live update progress UI, live website release auto-sync, ephemeral port fallback on busy port 6881, faster verified UDP tracker pool (replaced 2 dead DNS trackers), and updated Ubuntu 24.04.4 / Debian 13.8.0 curated ISO links.
           make_latest: true
           files: |
             rawtorrent-desktop-windows-x64.exe
@@ -83,9 +83,9 @@ jobs:
       - name: Publish macOS DMG to public GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.2.2
-          name: RawTorrent v0.2.2
-          body: Native Rust v0.2.2 — stall & low-seeder warnings with snooze/remove/delete, Android UDP tracker scrape fix, Safe Search + promo-spam filter + word-boundary matching in Discover, JNI deadlock-free Arc locking, non-blocking desktop actions, modal scroll/occlude/Escape polish, and UI Off Mode 2-step delete confirmation.
+          tag_name: v0.2.3
+          name: RawTorrent v0.2.3
+          body: Native Rust v0.2.3 — animated live update progress UI, live website release auto-sync, ephemeral port fallback on busy port 6881, faster verified UDP tracker pool (replaced 2 dead DNS trackers), and updated Ubuntu 24.04.4 / Debian 13.8.0 curated ISO links.
           make_latest: true
           files: |
             RawTorrent-macOS-arm64.dmg

@@ -301,15 +301,59 @@ class LimitsModel {
   });
 }
 
+class UpdateProgress {
+  final String stage; // connecting | downloading | verifying | installing | done | error
+  final String message;
+  final int bytesDownloaded;
+  final int totalBytes;
+  final double speedMbps;
+  final String shaPrefix;
+
+  const UpdateProgress({
+    this.stage = 'connecting',
+    this.message = 'Connecting to GitHub Releases…',
+    this.bytesDownloaded = 0,
+    this.totalBytes = 0,
+    this.speedMbps = 0.0,
+    this.shaPrefix = '',
+  });
+
+  static UpdateProgress fromMap(Map<dynamic, dynamic> m) => UpdateProgress(
+        stage: (m['stage'] as String?) ?? 'connecting',
+        message: (m['message'] as String?) ?? '',
+        bytesDownloaded: (m['bytesDownloaded'] as num?)?.toInt() ?? 0,
+        totalBytes: (m['totalBytes'] as num?)?.toInt() ?? 0,
+        speedMbps: (m['speedMbps'] as num?)?.toDouble() ?? 0.0,
+        shaPrefix: (m['shaPrefix'] as String?) ?? '',
+      );
+}
+
 class EngineBridge {
   static const _ch = MethodChannel('com.rawtorrent.app/engine');
+  static void Function(String)? _onMagnet;
+  static void Function(UpdateProgress)? _onUpdateProgress;
+  static bool _handlerRegistered = false;
 
-  static void setMagnetListener(void Function(String) onMagnet) {
+  static void _ensureHandler() {
+    if (_handlerRegistered) return;
+    _handlerRegistered = true;
     _ch.setMethodCallHandler((call) async {
       if (call.method == 'onMagnetLink' && call.arguments is String) {
-        onMagnet(call.arguments as String);
+        _onMagnet?.call(call.arguments as String);
+      } else if (call.method == 'onUpdateProgress' && call.arguments is Map) {
+        _onUpdateProgress?.call(UpdateProgress.fromMap(call.arguments as Map));
       }
     });
+  }
+
+  static void setMagnetListener(void Function(String) onMagnet) {
+    _onMagnet = onMagnet;
+    _ensureHandler();
+  }
+
+  static void setUpdateProgressListener(void Function(UpdateProgress) onProgress) {
+    _onUpdateProgress = onProgress;
+    _ensureHandler();
   }
 
   static Future<Map<String, dynamic>> init() async {
