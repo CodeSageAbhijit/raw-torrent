@@ -10,7 +10,9 @@ pub mod dodi;
 pub mod fitgirl;
 pub mod knaben;
 pub mod nyaa;
+pub mod tamilmv;
 pub mod tpb;
+pub mod x1337;
 pub mod yts;
 
 use reqwest::Client;

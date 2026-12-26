@@ -44,13 +44,16 @@ function parseOpts(url: URL): { query: string; opts: FilterOptions } {
   const minRaw = Number(url.searchParams.get('min_seeders'));
   const limitRaw = Number(url.searchParams.get('limit'));
   const languageRaw = url.searchParams.get('language')?.trim() || null;
+  const sourceRaw = url.searchParams.get('source')?.trim() || null;
 
   return {
     query,
     opts: {
-      minSeeders: Number.isFinite(minRaw) && minRaw >= 0 ? Math.floor(minRaw) : 5,
+      // Default 10: aggressive enough to drop stalled/low-peer torrents.
+      minSeeders: Number.isFinite(minRaw) && minRaw >= 0 ? Math.floor(minRaw) : 10,
       language: languageRaw,
       limit: Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(Math.floor(limitRaw), 250) : 100,
+      source: sourceRaw,
     },
   };
 }
@@ -68,6 +71,7 @@ async function handleSearch(request: Request, ctx: ExecutionContext): Promise<Re
   cacheUrl.searchParams.set('min', String(opts.minSeeders));
   cacheUrl.searchParams.set('lang', opts.language ?? '');
   cacheUrl.searchParams.set('limit', String(opts.limit ?? 0));
+  cacheUrl.searchParams.set('src', opts.source ?? '');
   const cacheKey = new Request(cacheUrl.toString(), { method: 'GET' });
 
   const cachedResp = await cache.match(cacheKey);
@@ -133,6 +137,33 @@ export default {
     }
     if (url.pathname === '/api/v1/all/search' && request.method === 'GET') {
       return handleSearch(request, ctx);
+    }
+    if (url.pathname === '/debug/fetch' && request.method === 'GET') {
+      const target = url.searchParams.get('url');
+      if (!target) {
+        return jsonResponse({ status: 'error', message: 'missing `url`' }, 400);
+      }
+      const ua =
+        url.searchParams.get('ua') ??
+        'RawTorrent-Aggregator/0.2 (+https://apps.abhijit-kad.dev/rawtorrent)';
+      const maxRaw = Number(url.searchParams.get('max'));
+      const max = Number.isFinite(maxRaw) && maxRaw > 0 ? Math.min(maxRaw, 200000) : 6000;
+      try {
+        const res = await fetch(target, {
+          headers: { 'User-Agent': ua },
+          signal: AbortSignal.timeout(8000),
+        });
+        const body = await res.text();
+        return jsonResponse({
+          status: 'ok',
+          url: target,
+          http_status: res.status,
+          length: body.length,
+          head: body.slice(0, max),
+        });
+      } catch (e) {
+        return jsonResponse({ status: 'error', message: String(e) }, 502);
+      }
     }
     return jsonResponse({ status: 'error', message: 'not found' }, 404);
   },

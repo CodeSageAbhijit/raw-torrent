@@ -29,11 +29,13 @@ function languageOk(item: UnifiedTorrent, wantRaw: string): boolean {
 }
 
 export function applyPipeline(items: UnifiedTorrent[], opts: FilterOptions): UnifiedTorrent[] {
+  const wantSource = opts.source?.toLowerCase() ?? null;
   const kept = items.filter((item) => {
     const hasLink = Boolean(item.magnet_uri?.trim() || item.download_url?.trim());
     if (!hasLink) return false;
     if (item.seeders !== null && item.seeders < opts.minSeeders) return false;
     if (opts.language && !languageOk(item, opts.language)) return false;
+    if (wantSource && item.source.toLowerCase() !== wantSource) return false;
     return true;
   });
 

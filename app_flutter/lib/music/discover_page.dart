@@ -1151,7 +1151,7 @@ class TorrentSearchService {
     }
   }
 
-  Future<SearchBatch> search(String query, String category,
+  Future<SearchBatch> search(String query, String provider,
       {bool safeSearch = true, String? language}) async {
     final q = query.trim();
     if (q.isEmpty) {
@@ -1162,14 +1162,14 @@ class TorrentSearchService {
         archiveLoaded: 0,
       );
     }
-    final detectedIntent = classifyQueryIntent(q, category);
+    final detectedIntent = classifyQueryIntent(q, 'All');
     final qLc = q.toLowerCase();
     final tokens = qLc.split(RegExp(r'\s+')).where((t) => t.isNotEmpty).toList();
 
     final results = await Future.wait([
       _loadAcademicIndex(),
-      searchArchivePage(q, category, start: 0, safeSearch: safeSearch),
-      _searchAggregator(q, detectedIntent, qLc, language, safeSearch),
+      searchArchivePage(q, 'All', start: 0, safeSearch: safeSearch),
+      _searchAggregator(q, detectedIntent, qLc, language, safeSearch, provider),
     ]);
     final acadAll = results[0] as List<_AcademicEntry>;
     final (archiveItems, archiveTotal, filteredAdult, archiveError) =
@@ -1177,15 +1177,6 @@ class TorrentSearchService {
     final aggItems = results[2] as List<DiscoverItem>;
 
     final acadHits = acadAll.where((e) {
-      final catOk = switch (category) {
-        'All' => true,
-        'LLMs & AI' => e.displayCategory == 'LLMs & AI',
-        'Datasets' => e.displayCategory == 'Datasets' || e.displayCategory == 'LLMs & AI',
-        'Courses' => e.displayCategory == 'Courses' || e.category.toLowerCase() == 'course',
-        'Books' => e.displayCategory == 'Books' || e.category.toLowerCase() == 'paper',
-        _ => false,
-      };
-      if (!catOk) return false;
       if (safeSearch && _isExplicitContent(e.title, e.description, '', '')) return false;
       return tokens.every(
         (t) => e.titleLc.contains(t) || e.descLc.contains(t) || e.infoHash.contains(t),
@@ -1256,9 +1247,16 @@ class TorrentSearchService {
       if (seen.add(it.id)) out.add(it);
     }
 
-    // Merge multi-source aggregator results (Knaben, YTS, Nyaa), deduped by id.
+    // Merge multi-source aggregator results (Knaben, 1337x, TamilMV, YTS,
+    // Nyaa, FitGirl, DODI, TPB, Academic, Archive), deduped by id.
     for (final it in aggItems) {
       if (seen.add(it.id)) out.add(it);
+    }
+
+    // Provider filter: keep only items from the selected provider.
+    // "RawTorrent" keeps everything — unified results across the aggregator.
+    if (provider != 'RawTorrent') {
+      out.removeWhere((i) => !_providerMatches(i.source, provider));
     }
 
     return SearchBatch(
@@ -1299,9 +1297,11 @@ class TorrentSearchService {
     String qLc,
     String? language,
     bool safeSearch,
+    String provider,
   ) async {
-    // 1. Prefer the hosted worker (shared cache, all 8 sources).
-    final worker = await _workerSearch(query, language, safeSearch, intent, qLc);
+    // 1. Prefer the hosted worker (shared cache, all 10 sources).
+    final worker =
+        await _workerSearch(query, language, safeSearch, intent, qLc, provider);
     if (worker != null) return worker;
     // 2. Fallback: direct in-Dart fan-out (search keeps working if the worker is down).
     final settled = await Future.wait([
@@ -1312,7 +1312,7 @@ class TorrentSearchService {
     final all = <DiscoverItem>[
       for (final list in settled) ...list,
     ];
-    return _filterAggregator(all, language, safeSearch);
+    return _filterAggregator(all, language, safeSearch, provider);
   }
 
   /// Call the hosted worker's `/api/v1/all/search`. Returns null on any failure so the
@@ -1323,14 +1323,18 @@ class TorrentSearchService {
     bool safeSearch,
     QueryIntent intent,
     String qLc,
+    String provider,
   ) async {
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 8);
     try {
       final langParam =
           language != null ? '&language=${Uri.encodeComponent(language)}' : '';
+      final srcParam = _providerSource(provider) != null
+          ? '&source=${Uri.encodeComponent(_providerSource(provider)!)}'
+          : '';
       final uri = Uri.parse(
         '$_workerUrl/api/v1/all/search?query=${Uri.encodeComponent(query)}'
-        '&limit=60&min_seeders=5$langParam',
+        '&limit=60&min_seeders=10$langParam$srcParam',
       );
       final req = await client.getUrl(uri);
       req.headers.set(HttpHeaders.userAgentHeader, 'RawTorrent/0.2');
@@ -1347,6 +1351,11 @@ class TorrentSearchService {
             _isExplicitContent(item.title, item.fullDescription, '', '')) {
           continue;
         }
+        // Providers whose source ids the worker does not filter on itself
+        // (Academic, Archive) are matched client-side.
+        if (provider != 'RawTorrent' && !_providerMatches(item.source, provider)) {
+          continue;
+        }
         out.add(item);
       }
       return out;
@@ -1354,6 +1363,63 @@ class TorrentSearchService {
       return null; // worker unreachable → caller falls back to direct fan-out
     } finally {
       client.close(force: true);
+    }
+  }
+
+  /// Provider chip → aggregator source id sent to the worker (`null` = all providers).
+  static String? _providerSource(String provider) {
+    switch (provider) {
+      case 'Knaben':
+        return 'knaben';
+      case '1337x':
+        return '1337x';
+      case 'PirateBay':
+        return 'tpb';
+      case 'TamilMV':
+        return 'tamilmv';
+      case 'YTS':
+        return 'yts';
+      case 'Nyaa':
+        return 'nyaa';
+      case 'FitGirl':
+        return 'fitgirl';
+      case 'DODI':
+        return 'dodi';
+      default:
+        return null; // RawTorrent / Academic / Archive
+    }
+  }
+
+  /// Whether an item's source label matches the selected provider chip.
+  /// Mirrors `rawtorrent_aggregator`'s GPUI `provider_matches` (case-insensitive).
+  static bool _providerMatches(String itemSource, String provider) {
+    final s = itemSource.toLowerCase();
+    switch (provider) {
+      case 'RawTorrent':
+      case 'All':
+        return true;
+      case 'Knaben':
+        return s == 'knaben';
+      case '1337x':
+        return s == '1337x';
+      case 'PirateBay':
+        return s == 'tpb' || s == 'piratebay';
+      case 'TamilMV':
+        return s == 'tamilmv';
+      case 'YTS':
+        return s == 'yts';
+      case 'Nyaa':
+        return s == 'nyaa';
+      case 'FitGirl':
+        return s == 'fitgirl';
+      case 'DODI':
+        return s == 'dodi';
+      case 'Academic':
+        return s == 'academic';
+      case 'Archive':
+        return s == 'archive';
+      default:
+        return true;
     }
   }
 
@@ -1409,15 +1475,16 @@ class TorrentSearchService {
   }
 
   /// Local pipeline mirroring `rawtorrent_aggregator::pipeline::apply`: drop low-seeder and
-  /// empty-magnet results, apply the optional language and safe-search filters, dedup by
-  /// info_hash (keep highest seeders), sort by seeders desc.
+  /// empty-magnet results, apply the optional provider, language and safe-search filters,
+  /// dedup by info_hash (keep highest seeders), sort by seeders desc.
   static List<DiscoverItem> _filterAggregator(
-      List<DiscoverItem> items, String? language, bool safeSearch) {
-    const minSeeders = 5;
+      List<DiscoverItem> items, String? language, bool safeSearch, String provider) {
+    const minSeeders = 10;
     final best = <String, DiscoverItem>{};
     for (final it in items) {
       if (it.torrentUrl == null || it.torrentUrl!.trim().isEmpty) continue;
       if (it.seeders < minSeeders) continue;
+      if (provider != 'RawTorrent' && !_providerMatches(it.source, provider)) continue;
       if (language != null && !_languageOk(it, language)) continue;
       if (safeSearch &&
           _isExplicitContent(it.title, it.fullDescription, '', '')) {
@@ -1773,14 +1840,14 @@ class _DiscoverPageState extends State<DiscoverPage> {
 
   bool _searching = false;
   bool _loadingMore = false;
-  bool _hideDead = false;
+  bool _hideDead = true;
   bool _safeSearch = true;
   bool _hindiFilter = false;
   int _searchSeq = 0;
   SortMode _sortMode = SortMode.bestMatch;
   String? _searchError;
   String? _expandedId;
-  String _activeCategory = 'All';
+  String _activeProvider = 'RawTorrent';
   List<DiscoverItem> _results = const [];
   int _academicMatches = 0;
   int _archiveTotal = 0;
@@ -1790,16 +1857,21 @@ class _DiscoverPageState extends State<DiscoverPage> {
   DiscoverItem? _confirmItem;
   final Set<String> _downloadingIds = {};
 
-  static const _categories = [
-    'All',
-    'LLMs & AI',
-    'Datasets',
-    'Courses',
-    'Books',
-    'Open Movies',
-    'Audio',
-    'Software',
-    'Linux ISOs',
+  /// Provider chips shown in Discover — "RawTorrent" is our custom aggregator
+  /// (all sources); the rest are direct providers so the user knows exactly
+  /// where the file will come from.
+  static const _providers = [
+    'RawTorrent',
+    'Knaben',
+    '1337x',
+    'PirateBay',
+    'TamilMV',
+    'YTS',
+    'Nyaa',
+    'FitGirl',
+    'DODI',
+    'Academic',
+    'Archive',
   ];
 
   @override
@@ -1844,7 +1916,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
     try {
       final batch = await _service.search(
         q,
-        _activeCategory,
+        _activeProvider,
         safeSearch: _safeSearch,
         language: _hindiFilter ? 'hindi' : null,
       );
@@ -1883,7 +1955,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
     try {
       final (more, total, filtered, err) = await _service.searchArchivePage(
         q,
-        _activeCategory,
+        'All',
         start: _archiveLoaded,
         safeSearch: _safeSearch,
       );
@@ -2020,7 +2092,9 @@ class _DiscoverPageState extends State<DiscoverPage> {
     final p = MusicTheme.of(context);
     final showingCurated = _queryCtrl.text.trim().isEmpty && _results.isEmpty;
     final rawList = showingCurated
-        ? _curatedCatalog.where((i) => _activeCategory == 'All' || i.category == _activeCategory).toList()
+        ? _curatedCatalog
+            .where((i) => TorrentSearchService._providerMatches(i.source, _activeProvider))
+            .toList()
         : _results;
     final deadCount = rawList.where((i) => i.health == HealthStatus.dead).length;
     final filtered = _hideDead
@@ -2141,15 +2215,15 @@ class _DiscoverPageState extends State<DiscoverPage> {
             child: ListView.separated(
               scrollDirection: Axis.horizontal,
               padding: const EdgeInsets.symmetric(horizontal: 20),
-              itemCount: _categories.length,
+              itemCount: _providers.length,
               separatorBuilder: (_, _) => const SizedBox(width: 8),
               itemBuilder: (_, i) {
-                final c = _categories[i];
-                final sel = c == _activeCategory;
+                final c = _providers[i];
+                final sel = c == _activeProvider;
                 return GestureDetector(
                   onTap: () {
                     HapticFeedback.selectionClick();
-                    setState(() => _activeCategory = c);
+                    setState(() => _activeProvider = c);
                     if (_queryCtrl.text.trim().isNotEmpty) _search(_queryCtrl.text);
                   },
                   child: Container(

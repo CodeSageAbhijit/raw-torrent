@@ -20,6 +20,8 @@ export interface FilterOptions {
   minSeeders: number;
   language: string | null;
   limit: number | null;
+  /** Provider filter: keep only items whose `source` matches (case-insensitive). */
+  source: string | null;
 }
 
 export interface AggregatedSearch {

@@ -37,11 +37,15 @@ pub fn default_domains(site: &str) -> &'static [&'static str] {
         "tpb" => &["thepiratebay.org", "tpbs.to", "piratebay.online"],
         "fitgirl" => &["fitgirl-repacks.site", "fitgirl-repacks.xyz"],
         "dodi" => &["dodi-repacks.download", "dodi-repacks.site"],
+        "1337x" => &["1337x.to", "1337x.is", "1337x.st", "1337x.gov"],
+        "tamilmv" => &["tamilmv.run", "tamilmv.co", "tamilmv.website", "tamilmv.style"],
         _ => &[],
     }
 }
 
-pub const ALL_SITES: [&str; 6] = ["knaben", "yts", "nyaa", "tpb", "fitgirl", "dodi"];
+pub const ALL_SITES: [&str; 8] = [
+    "knaben", "yts", "nyaa", "tpb", "fitgirl", "dodi", "1337x", "tamilmv",
+];
 
 #[derive(Debug, Default)]
 pub struct MirrorRegistry {

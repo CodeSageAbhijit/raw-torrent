@@ -57,6 +57,9 @@ pub struct SearchQuery {
     pub limit: Option<usize>,
     pub language: Option<String>,
     pub min_seeders: Option<u32>,
+    /// Provider filter: keep only results from this source (case-insensitive),
+    /// e.g. `"knaben"`, `"1337x"`, `"tpb"`, `"tamilmv"`. `None` = all providers.
+    pub source: Option<String>,
 }
 
 pub fn router() -> Router {
@@ -85,18 +88,20 @@ async fn search_handler(
     }
 
     let opts = FilterOptions {
-        min_seeders: params.min_seeders.unwrap_or(5),
+        min_seeders: params.min_seeders.unwrap_or(10),
         language: params.language.clone(),
         limit: Some(params.limit.unwrap_or(100)),
+        source: params.source.clone(),
     };
 
     // Cache key includes the filters that change results.
     let cache_key = format!(
-        "{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}",
         query.to_lowercase(),
         opts.min_seeders,
         opts.language.as_deref().unwrap_or(""),
-        opts.limit.unwrap_or(0)
+        opts.limit.unwrap_or(0),
+        opts.source.as_deref().unwrap_or("")
     );
 
     // 1. Fresh cache hit → serve instantly.

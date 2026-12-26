@@ -16,20 +16,26 @@ use std::collections::HashMap;
 
 #[derive(Clone, Debug)]
 pub struct FilterOptions {
-    /// Minimum seeders for a torrent to count as "alive". Default 5.
+    /// Minimum seeders for a torrent to count as "alive". Default 10 — aggressive enough to
+    /// drop stalled/low-peer torrents while keeping healthy ones. Sources reporting no peer
+    /// data (`seeders == None`) are kept regardless.
     pub min_seeders: u32,
     /// Optional language preference passed to sources and used for the Hindi title fallback.
     pub language: Option<String>,
     /// Optional cap on returned results (after filtering/sorting). `None` = no cap.
     pub limit: Option<usize>,
+    /// Optional provider filter: keep only items whose `source` matches (case-insensitive),
+    /// e.g. `"knaben"`, `"1337x"`, `"tpb"`, `"tamilmv"`. `None` = all providers.
+    pub source: Option<String>,
 }
 
 impl Default for FilterOptions {
     fn default() -> Self {
         Self {
-            min_seeders: 5,
+            min_seeders: 10,
             language: None,
             limit: None,
+            source: None,
         }
     }
 }
@@ -95,6 +101,10 @@ pub fn apply(items: Vec<UnifiedTorrent>, opts: &FilterOptions) -> Vec<UnifiedTor
             Some(lang) => language_ok(t, lang),
             None => true,
         })
+        .filter(|t| match &opts.source {
+            Some(want) => t.source.eq_ignore_ascii_case(want),
+            None => true,
+        })
         .collect();
 
     // 3: dedup by info_hash keeping highest seeders (unknown seeders count as 0).
@@ -151,11 +161,21 @@ mod tests {
             t("B", "bbb", Some(5), Some("magnet:x")),
             t("C", "ccc", None, Some("magnet:x")),
         ];
-        let out = apply(items, &FilterOptions::default());
+        // Explicit threshold so the test is independent of the default value.
+        let opts = FilterOptions {
+            min_seeders: 5,
+            ..Default::default()
+        };
+        let out = apply(items, &opts);
         let titles: Vec<_> = out.iter().map(|t| t.title.as_str()).collect();
         assert!(titles.contains(&"B"));
         assert!(titles.contains(&"C"));
         assert!(!titles.contains(&"A"));
+    }
+
+    #[test]
+    fn default_min_seeders_is_ten() {
+        assert_eq!(FilterOptions::default().min_seeders, 10);
     }
 
     #[test]
@@ -165,9 +185,28 @@ mod tests {
             t("Same Movie (yts)", "dup1", Some(20), Some("magnet:x")),
             t("Same Movie (nyaa)", "dup1", Some(12), Some("magnet:x")),
         ];
-        let out = apply(items, &FilterOptions::default());
+        let opts = FilterOptions {
+            min_seeders: 5,
+            ..Default::default()
+        };
+        let out = apply(items, &opts);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].seeders, Some(20));
+    }
+
+    #[test]
+    fn source_filter_keeps_only_matching_provider() {
+        let mut a = t("Knaben item", "aaa", Some(20), Some("magnet:x"));
+        a.source = "knaben".into();
+        let mut b = t("YTS item", "bbb", Some(20), Some("magnet:x"));
+        b.source = "yts".into();
+        let opts = FilterOptions {
+            source: Some("knaben".into()),
+            ..Default::default()
+        };
+        let out = apply(vec![a, b], &opts);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].source, "knaben");
     }
 
     #[test]

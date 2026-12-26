@@ -16,6 +16,8 @@ export const DEFAULT_DOMAINS: Record<string, readonly string[]> = {
   tpb: ['thepiratebay.org', 'tpbs.to', 'piratebay.online'],
   fitgirl: ['fitgirl-repacks.site', 'fitgirl-repacks.xyz'],
   dodi: ['dodi-repacks.download', 'dodi-repacks.site'],
+  '1337x': ['1337x.to', '1337x.is', '1337x.st', '1337x.gov'],
+  tamilmv: ['tamilmv.run', 'tamilmv.co', 'tamilmv.website', 'tamilmv.style'],
 };
 
 export const DEFAULT_MANIFEST_URL =

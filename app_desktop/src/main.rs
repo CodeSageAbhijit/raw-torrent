@@ -116,7 +116,7 @@ struct DesktopApp {
     discover_query: String,
     discover_cursor: usize,
     discover_focus: FocusHandle,
-    discover_category: &'static str,
+    discover_provider: &'static str,
     discover_sort: discover::SortMode,
     discover_hide_dead: bool,
     discover_safe_search: bool,
@@ -304,9 +304,9 @@ impl DesktopApp {
             discover_query: String::new(),
             discover_cursor: 0,
             discover_focus,
-            discover_category: "All",
+            discover_provider: "RawTorrent",
             discover_sort: discover::SortMode::BestMatch,
-            discover_hide_dead: false,
+            discover_hide_dead: true,
             discover_safe_search: true,
             discover_hindi: false,
             discover_expanded_id: None,
@@ -928,7 +928,7 @@ impl DesktopApp {
         }
         self.discover_search_seq = self.discover_search_seq.wrapping_add(1);
         let seq = self.discover_search_seq;
-        let cat = self.discover_category.to_string();
+        let provider = self.discover_provider.to_string();
         let safe = self.discover_safe_search;
         let hindi = self.discover_hindi;
         let results_slot = self.discover_results.clone();
@@ -940,7 +940,7 @@ impl DesktopApp {
         rt.spawn(async move {
             // `language` selects a Hindi/multi filter; None = no language preference.
             let language = if hindi { Some("hindi") } else { None };
-            let res = discover::search_all(&q, &cat, safe, language).await;
+            let res = discover::search_all(&q, &provider, safe, language).await;
             if let Ok(mut g) = results_slot.lock() {
                 *g = Some((seq, res));
             }
@@ -957,7 +957,7 @@ impl DesktopApp {
             return;
         }
         let seq = self.discover_search_seq;
-        let cat = self.discover_category.to_string();
+        let cat = "All".to_string();
         let safe = self.discover_safe_search;
         let start = self.discover_archive_loaded;
         let slot = self.discover_more_results.clone();
@@ -1132,7 +1132,7 @@ impl DesktopApp {
         let mut items: Vec<discover::DiscoverItem> = if showing_curated {
             discover::curated_catalog()
                 .into_iter()
-                .filter(|i| self.discover_category == "All" || i.category == self.discover_category)
+                .filter(|i| discover::provider_matches(i.source, self.discover_provider))
                 .collect()
         } else {
             self.discover_shown.clone()
@@ -1167,11 +1167,11 @@ impl DesktopApp {
         };
 
         let mut cat_row = div().flex().flex_wrap().gap_2();
-        for cat in discover::CATEGORIES {
-            let sel = self.discover_category == cat;
+        for prov in discover::PROVIDERS {
+            let sel = self.discover_provider == prov;
             cat_row = cat_row.child(
                 div()
-                    .id(SharedString::from(format!("disc-cat-{cat}")))
+                    .id(SharedString::from(format!("disc-prov-{prov}")))
                     .cursor_pointer()
                     .px_3()
                     .py_1()
@@ -1184,13 +1184,13 @@ impl DesktopApp {
                     .text_color(if sel { rgb(0xFFFFFF).into() } else { p.text })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         sounds::play(SoundKind::Click, this.sound_enabled);
-                        this.discover_category = cat;
+                        this.discover_provider = prov;
                         if !this.discover_query.trim().is_empty() {
                             this.run_discover_search(cx);
                         }
                         cx.notify();
                     }))
-                    .child(cat),
+                    .child(prov),
             );
         }
 

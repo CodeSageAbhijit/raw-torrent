@@ -153,17 +153,43 @@ pub struct SearchBatch {
     pub archive_error: Option<String>,
 }
 
-pub const CATEGORIES: [&str; 9] = [
-    "All",
-    "LLMs & AI",
-    "Datasets",
-    "Courses",
-    "Books",
-    "Open Movies",
-    "Audio",
-    "Software",
-    "Linux ISOs",
+/// Provider chips for the Discover UI. "RawTorrent" is our custom aggregator (unified search
+/// across every provider through the hosted worker, deduped + scored); the others pin results
+/// to a single torrent provider so the user sees exactly where each file comes from.
+pub const PROVIDERS: [&str; 11] = [
+    "RawTorrent",
+    "Knaben",
+    "1337x",
+    "PirateBay",
+    "TamilMV",
+    "YTS",
+    "Nyaa",
+    "FitGirl",
+    "DODI",
+    "Academic",
+    "Archive",
 ];
+
+/// Whether an item's source label matches the selected provider chip.
+/// "RawTorrent" (and legacy "All") accept everything; the others match their provider label.
+pub fn provider_matches(item_source: &str, provider: &str) -> bool {
+    match provider {
+        "RawTorrent" | "All" => true,
+        "Knaben" => item_source.eq_ignore_ascii_case("knaben"),
+        "1337x" => item_source.eq_ignore_ascii_case("1337x"),
+        "PirateBay" => {
+            item_source.eq_ignore_ascii_case("tpb") || item_source.eq_ignore_ascii_case("piratebay")
+        }
+        "TamilMV" => item_source.eq_ignore_ascii_case("tamilmv"),
+        "YTS" => item_source.eq_ignore_ascii_case("yts"),
+        "Nyaa" => item_source.eq_ignore_ascii_case("nyaa"),
+        "FitGirl" => item_source.eq_ignore_ascii_case("fitgirl"),
+        "DODI" => item_source.eq_ignore_ascii_case("dodi"),
+        "Academic" => item_source.eq_ignore_ascii_case("academic"),
+        "Archive" => item_source.eq_ignore_ascii_case("archive"),
+        _ => true,
+    }
+}
 
 const ACADEMIC_DB_URL: &str = "https://academictorrents.com/database.xml";
 const ACADEMIC_CACHE_TTL_SECS: u64 = 12 * 3600;
@@ -1510,6 +1536,8 @@ fn source_label(s: &str) -> &'static str {
         "tpb" => "TPB",
         "fitgirl" => "FitGirl",
         "dodi" => "DODI",
+        "1337x" => "1337x",
+        "tamilmv" => "TamilMV",
         _ => "Aggregator",
     }
 }
@@ -1527,12 +1555,17 @@ fn aggregator_service_url() -> String {
 /// to the in-process fan-out when the service is unreachable, so desktop search keeps working
 /// even if the worker is down or over quota. The pipeline (seeders threshold, magnet-presence
 /// drop, info-hash dedup, seeder-descending sort) runs on whichever path answers.
-async fn search_aggregator_items(query: &str, language: Option<&str>) -> Vec<UnifiedTorrent> {
+async fn search_aggregator_items(
+    query: &str,
+    language: Option<&str>,
+    source: Option<String>,
+) -> Vec<UnifiedTorrent> {
     use rawtorrent_aggregator::{client, pipeline::FilterOptions};
     let opts = FilterOptions {
-        min_seeders: 5,
+        min_seeders: 10,
         language: language.map(|s| s.to_string()),
         limit: Some(60),
+        source,
     };
     // 1. Hosted worker first (16 s client timeout covers a cold worker fan-out).
     if let Ok(http) = http_client() {
@@ -1644,7 +1677,7 @@ fn map_aggregator_item(q_lc: &str, intent: QueryIntent, t: UnifiedTorrent) -> Di
 
 pub async fn search_all(
     query: &str,
-    category: &str,
+    provider: &str,
     safe_search: bool,
     language: Option<&str>,
 ) -> Result<SearchBatch, String> {
@@ -1660,34 +1693,38 @@ pub async fn search_all(
             archive_error: None,
         });
     }
-    let detected_intent = classify_query_intent(&q, category);
+    let detected_intent = classify_query_intent(&q, "All");
     let q_lc = q.to_ascii_lowercase();
     let tokens: Vec<String> = q_lc
         .split_whitespace()
         .map(|s| s.to_string())
         .collect();
 
+    // Provider chip → aggregator source id (`None` = every provider). The post-merge
+    // `provider_matches` filter handles the Academic/Archive/RawTorrent cases.
+    let agg_source: Option<String> = match provider {
+        "Knaben" => Some("knaben".into()),
+        "1337x" => Some("1337x".into()),
+        "PirateBay" => Some("tpb".into()),
+        "TamilMV" => Some("tamilmv".into()),
+        "YTS" => Some("yts".into()),
+        "Nyaa" => Some("nyaa".into()),
+        "FitGirl" => Some("fitgirl".into()),
+        "DODI" => Some("dodi".into()),
+        _ => None,
+    };
+
     let (academic_all, archive_res, agg_items) = tokio::join!(
         load_academic_index(),
-        search_archive_page(&q, category, 0, safe_search),
-        search_aggregator_items(&q, language),
+        search_archive_page(&q, "All", 0, safe_search),
+        search_aggregator_items(&q, language, agg_source),
     );
 
-    // Match ALL Academic Torrents entries (ZERO cap!).
+    // Match ALL Academic Torrents entries (ZERO cap!). Provider chips replaced category
+    // filtering, so every academic entry passes the (former) category gate.
     let mut acad_hits: Vec<AcademicEntry> = academic_all
         .into_iter()
         .filter(|e| {
-            let cat_ok = match category {
-                "All" => true,
-                "LLMs & AI" => e.display_category == "LLMs & AI",
-                "Datasets" => e.display_category == "Datasets" || e.display_category == "LLMs & AI",
-                "Courses" => e.display_category == "Courses" || e.category.eq_ignore_ascii_case("course"),
-                "Books" => e.display_category == "Books" || e.category.eq_ignore_ascii_case("paper"),
-                _ => false,
-            };
-            if !cat_ok {
-                return false;
-            }
             if safe_search && is_explicit_content(&e.title, &e.description, "", "") {
                 return false;
             }
@@ -1804,6 +1841,12 @@ pub async fn search_all(
         if seen.insert(item.id.clone()) {
             items.push(item);
         }
+    }
+
+    // Provider filter: keep only items from the selected provider
+    // ("RawTorrent" keeps everything — our custom aggregator's unified results).
+    if provider != "RawTorrent" {
+        items.retain(|i| provider_matches(i.source, provider));
     }
 
     sort_items(&mut items, SortMode::BestMatch);

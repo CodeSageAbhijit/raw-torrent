@@ -7,7 +7,7 @@
 
 use crate::model::UnifiedTorrent;
 use crate::pipeline::{self, FilterOptions};
-use crate::sources::{self, dodi, fitgirl, knaben, nyaa, tpb, yts};
+use crate::sources::{self, dodi, fitgirl, knaben, nyaa, tamilmv, tpb, x1337, yts};
 use reqwest::Client;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -67,13 +67,15 @@ pub async fn search(client: &Client, query: &str, opts: &FilterOptions) -> Aggre
     // `errors` and the rest still contribute results (graceful degradation, hidden from the UI).
     let q = query.to_string();
     let per_source = Duration::from_secs(6);
-    let (kn, yt, ny, tp, fg, dd) = tokio::join!(
+    let (kn, yt, ny, tp, fg, dd, x13, tmv) = tokio::join!(
         tokio::time::timeout(per_source, knaben::search(client, &q, &registry)),
         tokio::time::timeout(per_source, yts::search(client, &q, &registry)),
         tokio::time::timeout(per_source, nyaa::search(client, &q, &registry)),
         tokio::time::timeout(per_source, tpb::search(client, &q, &registry)),
         tokio::time::timeout(per_source, fitgirl::search(client, &q, &registry)),
         tokio::time::timeout(per_source, dodi::search(client, &q, &registry)),
+        tokio::time::timeout(per_source, x1337::search(client, &q, &registry)),
+        tokio::time::timeout(per_source, tamilmv::search(client, &q, &registry)),
     );
 
     let mut raw: Vec<UnifiedTorrent> = Vec::new();
@@ -87,6 +89,8 @@ pub async fn search(client: &Client, query: &str, opts: &FilterOptions) -> Aggre
         ("tpb", tp),
         ("fitgirl", fg),
         ("dodi", dd),
+        ("1337x", x13),
+        ("tamilmv", tmv),
     ] {
         match res {
             Ok(Ok(items)) => {
@@ -103,7 +107,7 @@ pub async fn search(client: &Client, query: &str, opts: &FilterOptions) -> Aggre
     let result = AggregatedSearch {
         items: pipeline::apply(raw, opts),
         errors,
-        sources_queried: 6,
+        sources_queried: 8,
         sources_with_results: with_results,
     };
 
@@ -133,6 +137,9 @@ pub async fn search_via_service(
     );
     if let Some(lang) = &opts.language {
         url.push_str(&format!("&language={}", urlencoding::encode(lang)));
+    }
+    if let Some(src) = &opts.source {
+        url.push_str(&format!("&source={}", urlencoding::encode(src)));
     }
     let value: serde_json::Value = client
         .get(&url)

@@ -6,7 +6,9 @@ import { dodiAdapter } from './dodi';
 import { fitgirlAdapter } from './fitgirl';
 import { knabenAdapter } from './knaben';
 import { nyaaAdapter } from './nyaa';
+import { tamilmvAdapter } from './tamilmv';
 import { tpbAdapter } from './tpb';
+import { x1337Adapter } from './x1337';
 import { ytsAdapter } from './yts';
 
 /**
@@ -20,6 +22,8 @@ export const SOURCE_ADAPTERS: SourceAdapter[] = [
   tpbAdapter,
   fitgirlAdapter,
   dodiAdapter,
+  x1337Adapter,
+  tamilmvAdapter,
   academicAdapter,
   archiveAdapter,
 ];
