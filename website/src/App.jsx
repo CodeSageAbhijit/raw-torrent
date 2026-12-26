@@ -122,7 +122,7 @@ export default function App() {
             transition={{ duration: 0.55 }}
             className="text-4xl sm:text-6xl font-extrabold tracking-[-0.035em] leading-[1.06] max-w-3xl mx-auto"
           >
-            11 MB torrent engine,
+            Lightweight torrent engine,
             <br />
             built for{' '}
             <span className="text-transparent bg-clip-text bg-gradient-to-r from-[#FA243C] via-[#FF6B4A] to-[#FF9F0A]">
@@ -190,7 +190,7 @@ export default function App() {
               className="btn-sheen inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-surface border border-white/10 hover:border-mint/50 text-xs font-medium text-muted hover:text-ink group"
             >
               <span className="w-1.5 h-1.5 rounded-full bg-mint" />
-              Android ARM64 · 30.8 MB · Zero FUSE
+              Android ARM64 · Lightweight · Zero FUSE
               <ArrowRight className="w-3 h-3 text-faint group-hover:translate-x-0.5 transition-transform" />
             </a>
             <a
@@ -220,8 +220,8 @@ export default function App() {
             className="mt-12 grid grid-cols-2 sm:grid-cols-4 gap-4 max-w-[820px] mx-auto"
           >
             {[
-              { label: 'Windows zip', val: 11.0, dec: 1, suf: ' MB' },
-              { label: 'macOS zip', val: 11.5, dec: 1, suf: ' MB' },
+              { label: 'Footprint', text: 'Lightweight' },
+              { label: 'Ad bloat', text: 'Zero' },
               { label: 'Desktop RAM', val: 79, dec: 0, pre: '~', suf: ' MB' },
               { label: 'Pipeline blocks', val: 192, dec: 0, suf: '' },
             ].map((m) => (
@@ -231,12 +231,16 @@ export default function App() {
                 className="rounded-2xl bg-surface/80 border border-white/[0.08] px-4 py-3.5 transition-colors"
               >
                 <div className="text-xl sm:text-2xl font-extrabold text-ink">
-                  <AnimatedCounter
-                    value={m.val}
-                    decimals={m.dec}
-                    prefix={m.pre}
-                    suffix={m.suf}
-                  />
+                  {m.text ? (
+                    m.text
+                  ) : (
+                    <AnimatedCounter
+                      value={m.val}
+                      decimals={m.dec}
+                      prefix={m.pre}
+                      suffix={m.suf}
+                    />
+                  )}
                 </div>
                 <div className="text-[11px] font-mono text-faint mt-0.5">{m.label}</div>
               </motion.div>

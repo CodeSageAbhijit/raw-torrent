@@ -151,7 +151,7 @@ class SettingsPage extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      'RawTorrent Native Engine v$version · ${ramGiB.toStringAsFixed(1)} GB RAM',
+                      'RawTorrent v$version',
                       style: musicStyle(color: p.text, size: 13.5, weight: FontWeight.w600),
                     ),
                     const SizedBox(height: 4),
@@ -172,7 +172,7 @@ class SettingsPage extends StatelessWidget {
                     ],
                     if (lastError != null && lastError!.isNotEmpty) ...[
                       const SizedBox(height: 6),
-                      Text('Last issue: $lastError', style: musicStyle(color: p.accent, size: 11.5)),
+                      Text('Something went wrong. Please try again.', style: musicStyle(color: p.accent, size: 11.5)),
                     ],
                   ],
                 ),

@@ -147,6 +147,8 @@ struct DesktopApp {
     files_draft: HashSet<usize>,
     files_loaded_for: Option<usize>,
     available_update: Arc<Mutex<Option<updater::UpdateInfo>>>,
+    update_checking: Arc<Mutex<bool>>,
+    update_check_msg: Arc<Mutex<Option<String>>>,
     update_downloading: bool,
     update_modal_open: bool,
     update_progress: Arc<Mutex<updater::UpdateProgress>>,
@@ -189,7 +191,7 @@ impl DesktopApp {
                 }
                 Err(err) => {
                     tracing::error!(error = %format!("{err:#}"), "Engine init failed");
-                    *st_c.lock().unwrap() = format!("Init error: {err:#}");
+                    *st_c.lock().unwrap() = "Unable to start downloads right now. Please reopen the app.".to_string();
                 }
             }
         });
@@ -333,6 +335,8 @@ impl DesktopApp {
             files_draft: HashSet::new(),
             files_loaded_for: None,
             available_update,
+            update_checking: Arc::new(Mutex::new(false)),
+            update_check_msg: Arc::new(Mutex::new(None)),
             update_downloading: false,
             update_modal_open: false,
             update_progress: Arc::new(Mutex::new(updater::UpdateProgress::default())),
@@ -614,7 +618,7 @@ impl DesktopApp {
         sounds::play(SoundKind::Logo, self.sound_enabled);
         self.toast = Some((
             format!(
-                "RawTorrent v{} · Max-Speed Rust + GPUI · Peak {:.1} MB/s",
+                "RawTorrent v{} · Peak {:.1} MB/s",
                 env!("CARGO_PKG_VERSION"),
                 self.peak_mbps
             ),
@@ -665,7 +669,7 @@ impl DesktopApp {
                 })
                 .await
                 .map(|h| h.id())
-                .map_err(|e| format!("Add failed: {e:#}"));
+                .map_err(|_| "Could not add this download. Please check the link or file.".to_string());
             if let Ok(mut g) = results_slot.lock() {
                 g.push_back(res);
             }
@@ -727,7 +731,7 @@ impl DesktopApp {
                             overwrite: true,
                             label: None,
                         }))
-                        .map_err(|e| format!("Add failed: {e:#}"))?;
+                        .map_err(|_| "Could not add this download. Please check the link or file.".to_string())?;
                     Ok(handle.id())
                 })
                 .await;
@@ -767,7 +771,7 @@ impl DesktopApp {
             };
             if let Err(err) = res {
                 if let Ok(mut q) = toast_slot.lock() {
-                    q.push_back((format!("Action failed: {err:#}"), true));
+                    q.push_back(("That action couldn't be completed. Please try again.".to_string(), true));
                 }
             }
         });
@@ -977,7 +981,7 @@ impl DesktopApp {
                         Ok(batch) => {
                             if batch.items.is_empty() {
                                 self.discover_error = Some(match batch.archive_error {
-                                    Some(err) => format!("No local matches; Archive search error: {err}"),
+                                    Some(_) => "No results found right now. Please try again.".to_string(),
                                     None => format!(
                                         "No open-data or public-domain torrents found for \"{}\".",
                                         self.discover_query.trim()
@@ -986,7 +990,7 @@ impl DesktopApp {
                             } else {
                                 self.discover_error = batch
                                     .archive_error
-                                    .map(|err| format!("Showing Academic results (Archive unavailable: {err})"));
+                                    .map(|_| "Some sources are temporarily unavailable — showing available results.".to_string());
                             }
                             self.discover_academic_matches = batch.academic_matches;
                             self.discover_archive_total = batch.archive_total;
@@ -1586,20 +1590,16 @@ impl DesktopApp {
             "Featured Open-Source, LLMs & ISOs".to_string()
         } else if self.discover_filtered_adult > 0 {
             format!(
-                "{} Academic + {} Archive · Detected: {} ({} shown · {} filtered)",
-                self.discover_academic_matches,
-                self.discover_archive_total,
-                self.discover_detected_intent.label(),
+                "{} results · {} ({} hidden)",
                 self.discover_shown.len(),
+                self.discover_detected_intent.label(),
                 self.discover_filtered_adult
             )
         } else {
             format!(
-                "{} Academic + {} Archive · Detected: {} ({} shown)",
-                self.discover_academic_matches,
-                self.discover_archive_total,
-                self.discover_detected_intent.label(),
-                self.discover_shown.len()
+                "{} results · {}",
+                self.discover_shown.len(),
+                self.discover_detected_intent.label()
             )
         };
         let can_load_more = !showing_curated
@@ -1615,7 +1615,7 @@ impl DesktopApp {
                 div()
                     .text_sm()
                     .text_color(p.text_secondary)
-                    .child("Search the full Academic Torrents catalog (LLMs, datasets, papers) + Internet Archive (books, movies, audio, software) with live BEP-15 UDP peer health checks and Wilson-score ranking — zero result caps."),
+                    .child("Search datasets, AI models, books, movies, audio, and software with live availability checks."),
             )
             .child(
                 div()
@@ -4135,11 +4135,22 @@ impl DesktopApp {
     fn render_settings_page(&mut self, p: MusicPalette, cx: &mut Context<Self>) -> impl IntoElement {
         let is_dark = p.is_dark;
         let sfx = self.sound_enabled;
-        let status = self
-            .engine_status
+        let upd_info = self
+            .available_update
             .lock()
-            .map(|s| s.clone())
-            .unwrap_or_default();
+            .ok()
+            .and_then(|g| g.clone());
+        let upd_checking = self
+            .update_checking
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(false);
+        let upd_msg = self
+            .update_check_msg
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let current_ver = format!("v{}", env!("CARGO_PKG_VERSION"));
 
         div()
             .flex()
@@ -4311,7 +4322,7 @@ impl DesktopApp {
                                     ),
                             ),
                     )
-                    // Storage & Engine Info
+                    // Storage
                     .child(
                         div()
                             .p_5()
@@ -4327,11 +4338,15 @@ impl DesktopApp {
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::EXTRA_BOLD)
                                     .text_color(p.text_secondary)
-                                    .child("ENGINE & STORAGE"),
+                                    .child("STORAGE"),
                             )
-                            .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).text_color(p.text).child(status))
-                            .child(div().text_xs().whitespace_normal().text_color(p.text_secondary).child(format!("Downloads: {}", self.download_dir.display())))
-                            .child(div().text_xs().whitespace_normal().text_color(p.text_secondary).child(format!("Log file: {}", self.logs.path.display())))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .whitespace_normal()
+                                    .text_color(p.text_secondary)
+                                    .child(format!("Downloads folder: {}", self.download_dir.display())),
+                            )
                             .child(
                                 div()
                                     .id("settings-folder-btn")
@@ -4351,6 +4366,140 @@ impl DesktopApp {
                                         this.open_downloads_folder();
                                     }))
                                     .child("Open Downloads Folder"),
+                            ),
+                    )
+                    // About & Updates
+                    .child(
+                        div()
+                            .p_5()
+                            .rounded_2xl()
+                            .bg(p.card)
+                            .border_1()
+                            .border_color(p.hairline)
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                    .text_color(p.text_secondary)
+                                    .child("ABOUT & UPDATES"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(p.text)
+                                                    .child(format!("RawTorrent {current_ver}")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(if upd_info.is_some() {
+                                                        p.accent
+                                                    } else {
+                                                        p.text_secondary
+                                                    })
+                                                    .child(if upd_checking {
+                                                        "Checking for updates…".to_string()
+                                                    } else if let Some(ref info) = upd_info {
+                                                        format!("Update {} is available", info.version)
+                                                    } else if let Some(msg) = upd_msg {
+                                                        msg
+                                                    } else {
+                                                        "Updates are verified before installing.".to_string()
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .when(upd_info.is_some(), |row| {
+                                                row.child(
+                                                    div()
+                                                        .id("settings-update-now-btn")
+                                                        .cursor_pointer()
+                                                        .px_3()
+                                                        .py_1()
+                                                        .rounded_full()
+                                                        .bg(p.accent)
+                                                        .text_xs()
+                                                        .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                                        .text_color(rgb(0xFFFFFF))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.update_modal_open = true;
+                                                            cx.notify();
+                                                        }))
+                                                        .child("Update Now"),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .id("settings-check-update-btn")
+                                                    .cursor_pointer()
+                                                    .px_3()
+                                                    .py_1()
+                                                    .rounded_full()
+                                                    .bg(p.fill)
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(p.text)
+                                                    .hover(|s| s.opacity(0.85))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        let already = this
+                                                            .update_checking
+                                                            .lock()
+                                                            .map(|g| *g)
+                                                            .unwrap_or(false);
+                                                        if already {
+                                                            return;
+                                                        }
+                                                        if let Ok(mut g) = this.update_checking.lock() {
+                                                            *g = true;
+                                                        }
+                                                        if let Ok(mut g) = this.update_check_msg.lock() {
+                                                            *g = None;
+                                                        }
+                                                        sounds::play(SoundKind::Click, this.sound_enabled);
+                                                        cx.notify();
+                                                        let slot = this.available_update.clone();
+                                                        let checking = this.update_checking.clone();
+                                                        let msg_slot = this.update_check_msg.clone();
+                                                        this.rt.spawn(async move {
+                                                            let found = updater::check_for_update().await;
+                                                            if let Some(info) = found {
+                                                                if let Ok(mut g) = slot.lock() {
+                                                                    *g = Some(info.clone());
+                                                                }
+                                                                if let Ok(mut g) = msg_slot.lock() {
+                                                                    *g = Some(format!("Update {} is available", info.version));
+                                                                }
+                                                            } else if let Ok(mut g) = msg_slot.lock() {
+                                                                *g = Some(format!(
+                                                                    "You're on the latest version (v{})",
+                                                                    env!("CARGO_PKG_VERSION")
+                                                                ));
+                                                            }
+                                                            if let Ok(mut g) = checking.lock() {
+                                                                *g = false;
+                                                            }
+                                                        });
+                                                    }))
+                                                    .child(if upd_checking { "Checking…" } else { "Check for Updates" }),
+                                            ),
+                                    ),
                             ),
                     ),
             )
@@ -5287,14 +5436,14 @@ impl Render for DesktopApp {
                 let tips = [
                     "Tip: Use UI Off Mode when downloading large files to cut rendering overhead.",
                     "Tip: You can pick individual sub-files from any multi-file torrent.",
-                    "Tip: Every update is checked against its SHA-256 checksum before replacing the app.",
+                    "Tip: Every update is verified before replacing the app.",
                     "Tip: Keep Waiting lets you snooze stall warnings on rare 1-seeder swarms.",
                 ];
                 let tip_idx = ((self.phase * 0.25) as usize) % tips.len();
                 let stages = [
-                    "Connect & fetch checksum",
-                    "Download verified package",
-                    "Verify SHA-256 & integrity",
+                    "Check for latest package",
+                    "Download update",
+                    "Verify integrity",
                     "Install & relaunch app",
                 ];
                 let mut stage_list = div()
@@ -5487,7 +5636,7 @@ impl Render for DesktopApp {
                                                         fmt_size(prog.total_bytes)
                                                     )
                                                 } else if !prog.sha_prefix.is_empty() {
-                                                    format!("SHA-256: {}…", prog.sha_prefix)
+                                                    "Verified package".to_string()
                                                 } else {
                                                     "Preparing…".to_string()
                                                 })

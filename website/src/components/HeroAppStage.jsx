@@ -381,7 +381,7 @@ export default function HeroAppStage({ activePlatform, onSelect }) {
                           Found the hidden GitHub tab?
                         </h4>
                         <p className="text-xs text-black/60 leading-relaxed mt-2">
-                          One pure-Rust BitTorrent core powering Android (30.8 MB), macOS (21 MB), and Windows (11.0 MB zip) — zero ads, zero telemetry, zero Chromium.
+                          One lightweight, pure-Rust BitTorrent engine for Android, macOS, and Windows — zero ads, zero telemetry, zero Chromium.
                         </p>
                         <div className="flex flex-wrap gap-2.5 mt-4">
                           <a
@@ -580,7 +580,7 @@ export default function HeroAppStage({ activePlatform, onSelect }) {
 
                     <div className="relative z-10 mt-5 flex items-center justify-between">
                       <div className="px-2.5 py-1 rounded-full bg-black/55 border border-white/10 font-mono text-[10px] text-white/70 tabular-nums">
-                        {activePlatform === 'windows' ? 'x64 MSVC · 11.0 MB zip' : 'Metal GPUI · ~79 MB RAM'}
+                        {activePlatform === 'windows' ? 'x64 · Lightweight' : 'Metal · ~79 MB RAM'}
                       </div>
 
                       <div className="px-2 py-1.5 rounded-2xl bg-black/55 border border-white/12 backdrop-blur-md flex items-center gap-2">

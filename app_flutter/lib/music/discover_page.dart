@@ -1061,7 +1061,7 @@ class TorrentSearchService {
       req.headers.set(HttpHeaders.userAgentHeader, 'RawTorrent/0.2');
       final res = await req.close().timeout(const Duration(seconds: 16));
       if (res.statusCode != 200) {
-        return (<DiscoverItem>[], 0, 0, 'Internet Archive returned HTTP ${res.statusCode}');
+        return (<DiscoverItem>[], 0, 0, 'Search is temporarily unavailable');
       }
       final body = await res.transform(utf8.decoder).join();
       final decoded = jsonDecode(body) as Map<String, dynamic>;
@@ -1145,7 +1145,7 @@ class TorrentSearchService {
       }
       return (out, total, filteredAdult, null);
     } catch (e) {
-      return (<DiscoverItem>[], 0, 0, 'Archive search unavailable: $e');
+      return (<DiscoverItem>[], 0, 0, 'Search is temporarily unavailable');
     } finally {
       client.close(force: true);
     }
@@ -1859,10 +1859,10 @@ class _DiscoverPageState extends State<DiscoverPage> {
         _searching = false;
         if (batch.items.isEmpty) {
           _searchError = batch.archiveError != null
-              ? 'No local matches; ${batch.archiveError}'
+              ? 'No results found right now. Please try again.'
               : 'No open-data or public-domain torrents found for "$q".';
         } else if (batch.archiveError != null) {
-          _searchError = 'Showing Academic results (${batch.archiveError})';
+          _searchError = 'Some sources are temporarily unavailable — showing available results.';
         }
       });
     } catch (e) {
@@ -1938,7 +1938,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
         req.headers.set(HttpHeaders.userAgentHeader, 'RawTorrent/0.2');
         final res = await req.close().timeout(const Duration(seconds: 18));
         if (res.statusCode != 200) {
-          widget.onError('Could not fetch .torrent (HTTP ${res.statusCode})');
+          widget.onError('Could not open this torrent file. Please try again.');
           return;
         }
         final builder = BytesBuilder(copy: false);
@@ -2044,7 +2044,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
           Padding(
             padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
             child: Text(
-              'Full Academic Torrents (LLMs, datasets, papers) + Internet Archive (books, movies, audio, software) with live peer health & zero caps.',
+              'Search datasets, AI models, books, movies, audio, and software with live availability checks.',
               style: musicStyle(color: p.textSecondary, size: 12.5, height: 1.32),
             ),
           ),
@@ -2297,7 +2297,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
             child: Text(
               showingCurated
                   ? 'Featured Open-Source, LLMs & ISOs'
-                  : '$_academicMatches Academic + $_archiveTotal Archive · ${_detectedIntent.label}${_filteredAdult > 0 ? ' · $_filteredAdult filtered' : ''}',
+                  : '${_results.length} results · ${_detectedIntent.label}${_filteredAdult > 0 ? ' · $_filteredAdult hidden' : ''}',
               style: musicStyle(color: p.text, size: 17.5, weight: FontWeight.w800, tracking: -0.3),
             ),
           ),
@@ -2331,7 +2331,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
                     const SizedBox(width: 14),
                     Flexible(
                       child: Text(
-                        'Searching catalogs & checking live peer health…',
+                        'Searching…',
                         style: musicStyle(color: p.textSecondary, size: 13),
                       ),
                     ),

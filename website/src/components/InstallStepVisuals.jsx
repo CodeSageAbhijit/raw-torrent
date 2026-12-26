@@ -140,9 +140,9 @@ export default function InstallStepVisuals({ activePlatform, platforms = PLATFOR
     rawY.set(0);
   };
 
-  const macSize = platforms.find((p) => p.id === 'macos')?.size || '14.0 MB';
-  const winSize = platforms.find((p) => p.id === 'windows')?.size || '11.0 MB';
-  const apkSize = platforms.find((p) => p.id === 'android')?.size || '31.0 MB';
+  const macSize = platforms.find((p) => p.id === 'macos')?.size || 'Lightweight';
+  const winSize = platforms.find((p) => p.id === 'windows')?.size || 'Lightweight';
+  const apkSize = platforms.find((p) => p.id === 'android')?.size || 'Lightweight';
 
   return (
     <div className="grid grid-cols-1 md:grid-cols-2 gap-5">

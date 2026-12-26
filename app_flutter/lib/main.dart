@@ -108,8 +108,7 @@ class _RawTorrentMusicAppState extends State<RawTorrentMusicApp> {
           _version = (info['version'] as String?) ?? '0.2.4';
           _downloadPath = (info['downloadPath'] as String?) ?? '';
           _ramGiB = (info['ramGiB'] as num?)?.toDouble() ?? 6.0;
-          final err = (info['error'] as String?) ?? '';
-          _engineError = ok ? null : (err.isNotEmpty ? err : 'Engine failed to start');
+          _engineError = ok ? null : 'Unable to start downloads right now';
           if (!ok && _engineError != null) _lastError = _engineError;
         });
       }
@@ -258,7 +257,7 @@ class _RawTorrentMusicAppState extends State<RawTorrentMusicApp> {
         _toast('Added to Downloads');
         await _poll();
       } else {
-        _toast(err.isNotEmpty ? err : 'Could not add link', error: true);
+        _toast('Could not add this link. Please try again.', error: true);
       }
     } catch (e) {
       _toast('Could not add link: $e', error: true);
