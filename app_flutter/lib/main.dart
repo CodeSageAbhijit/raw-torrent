@@ -63,7 +63,7 @@ class _RawTorrentMusicAppState extends State<RawTorrentMusicApp> {
   SessionModel? _deleteTarget;
   final Map<int, DateTime> _stallSnoozedUntil = {};
 
-  String _version = '0.2.4';
+  String _version = '0.2.5';
   String _downloadPath = '';
   UpdateInfo? _availableUpdate;
   bool _updateBusy = false;
@@ -104,7 +104,7 @@ class _RawTorrentMusicAppState extends State<RawTorrentMusicApp> {
       if (mounted) {
         setState(() {
           _engineReady = ok;
-          _version = (info['version'] as String?) ?? '0.2.4';
+          _version = (info['version'] as String?) ?? '0.2.5';
           _downloadPath = (info['downloadPath'] as String?) ?? '';
           _engineError = ok ? null : 'Unable to start downloads right now';
           if (!ok && _engineError != null) _lastError = _engineError;
