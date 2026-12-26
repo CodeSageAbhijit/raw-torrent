@@ -1,0 +1,29 @@
+[package]
+name = "rawtorrent-aggregator"
+version = "0.1.0"
+edition = "2021"
+description = "Multi-source torrent search aggregator for RawTorrent: unified model, mirror registry, source adapters, filtering pipeline, and an axum search service"
+license = "MIT"
+
+[lib]
+name = "rawtorrent_aggregator"
+path = "src/lib.rs"
+
+[[bin]]
+name = "aggregator-server"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.7"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+urlencoding = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

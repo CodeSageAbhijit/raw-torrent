@@ -1,0 +1,27 @@
+# Hostless PaaS config for the RawTorrent aggregator service.
+# Docs: https://docs.hostless.cloud/app/hostlessfile
+#
+# The repo is a monorepo (rust_core, app_flutter, app_desktop, website, aggregator);
+# this app builds ONLY the `aggregator/` crate via its Dockerfile. The build context
+# is the aggregator directory, so the Dockerfile's COPY paths stay self-contained
+# (and the big rust_core/vendor tree is never uploaded to the builder).
+
+dockerfile_path: aggregator/Dockerfile
+working_directory: aggregator
+build_context_directory: aggregator
+
+build:
+  system: docker
+
+# Keep one warm replica — the whole point of the hosted path is an always-on cache
+# and a single shared IP hitting the torrent sources. Free plan allows 0.3 vCPU / 512 MB.
+scaling:
+  min_replicas: 1
+  max_replicas: 1
+  max_cpu: 0.3
+  max_memory: 512
+
+health_check:
+  type: http
+  http_path: /healthz
+  interval_in_seconds: 30

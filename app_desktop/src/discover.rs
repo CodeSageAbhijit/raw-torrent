@@ -25,6 +25,7 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 use tokio::net::UdpSocket;
+use rawtorrent_aggregator::model::UnifiedTorrent;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HealthStatus {
@@ -1500,7 +1501,134 @@ async fn search_archive_page(
 
 /// Full zero-cap search combining Academic Torrents (full local index + live BEP-15 UDP scrape)
 /// and Internet Archive (`rows=100`, paginatable via `load_more_archive`).
-pub async fn search_all(query: &str, category: &str, safe_search: bool) -> Result<SearchBatch, String> {
+/// Map an aggregator source id to a stable `&'static str` label for `DiscoverItem.source`.
+fn source_label(s: &str) -> &'static str {
+    match s {
+        "knaben" => "Knaben",
+        "yts" => "YTS",
+        "nyaa" => "Nyaa",
+        "tpb" => "TPB",
+        "fitgirl" => "FitGirl",
+        "dodi" => "DODI",
+        _ => "Aggregator",
+    }
+}
+
+/// Run the multi-source aggregator (Knaben, YTS, Nyaa, TPB, FitGirl, Dodi) and return unified,
+/// filtered results. The aggregator crate applies the seeders threshold, magnet-presence drop,
+/// info-hash dedup, and seeder-descending sort internally.
+async fn search_aggregator_items(query: &str, language: Option<&str>) -> Vec<UnifiedTorrent> {
+    use rawtorrent_aggregator::{client, pipeline::FilterOptions};
+    let http = client::http_client();
+    let opts = FilterOptions {
+        min_seeders: 5,
+        language: language.map(|s| s.to_string()),
+        limit: Some(60),
+    };
+    client::search(&http, query, &opts).await.items
+}
+
+/// Map a unified aggregator result into a GPUI `DiscoverItem`, reusing the existing scoring,
+/// health, and safety helpers so aggregator results rank consistently with academic/archive.
+fn map_aggregator_item(q_lc: &str, intent: QueryIntent, t: UnifiedTorrent) -> DiscoverItem {
+    let seeders_opt = t.seeders;
+    let seeders = seeders_opt.unwrap_or(0);
+    let leechers = t.leechers.unwrap_or(0);
+    let health = match seeders_opt {
+        None => HealthStatus::Unknown,
+        Some(s) if s >= 10 => HealthStatus::Healthy,
+        Some(s) if s >= 1 => HealthStatus::LowPeers,
+        Some(_) => HealthStatus::Dead,
+    };
+    let size_bytes = t.size_bytes.unwrap_or(0);
+    let downloads = t.extra.get("grabs").and_then(|v| v.as_u64()).unwrap_or(0);
+    let category = t
+        .category
+        .clone()
+        .filter(|c| !c.trim().is_empty())
+        .unwrap_or_else(|| "General".to_string());
+    let label = source_label(&t.source);
+    let desc = t.description.clone().unwrap_or_default();
+
+    // Download URL: prefer the magnet (handled by TorrentSource::Magnet), else a direct .torrent.
+    let torrent_url = t
+        .magnet_uri
+        .clone()
+        .or_else(|| t.download_url.clone())
+        .unwrap_or_else(|| {
+            format!(
+                "magnet:?xt=urn:btih:{}",
+                t.info_hash
+                    .as_deref()
+                    .unwrap_or("0000000000000000000000000000000000000000")
+            )
+        });
+
+    let subtitle = if desc.chars().count() > 110 {
+        format!("{}…", desc.chars().take(110).collect::<String>())
+    } else if desc.is_empty() {
+        format!("{label} · {category}")
+    } else {
+        desc.clone()
+    };
+
+    let base_score =
+        compute_health_score(q_lc, &t.title, &desc, seeders, leechers, downloads, health);
+    let (warnings, mult) =
+        inspect_item_safety(intent, &t.title, &desc, &category, size_bytes, health);
+    let score = ((base_score as f64) * mult).round().clamp(1.0, 100.0) as u8;
+    let format_tags = extract_format_tags(&t.title, &desc);
+
+    let id = format!(
+        "agg_{}",
+        t.info_hash
+            .as_deref()
+            .unwrap_or(t.title.as_str())
+            .to_ascii_lowercase()
+    );
+    let year = t
+        .publish_date
+        .as_ref()
+        .filter(|d| d.len() >= 4 && d.as_bytes()[..4].iter().all(|b| b.is_ascii_digit()))
+        .map(|d| d[..4].to_string())
+        .unwrap_or_default();
+    let creator = t
+        .extra
+        .get("tracker")
+        .and_then(|v| v.as_str())
+        .unwrap_or(label)
+        .to_string();
+
+    DiscoverItem {
+        id,
+        torrent_url,
+        title: t.title,
+        subtitle,
+        full_description: desc,
+        category,
+        info_hash: t.info_hash,
+        thumbnail_url: t.poster_image_url,
+        creator,
+        year,
+        seeders,
+        leechers,
+        health,
+        size_bytes,
+        size_label: fmt_bytes(size_bytes),
+        downloads,
+        score,
+        source: label,
+        format_tags,
+        warnings,
+    }
+}
+
+pub async fn search_all(
+    query: &str,
+    category: &str,
+    safe_search: bool,
+    language: Option<&str>,
+) -> Result<SearchBatch, String> {
     let q = query.trim().to_string();
     if q.is_empty() {
         return Ok(SearchBatch {
@@ -1520,9 +1648,10 @@ pub async fn search_all(query: &str, category: &str, safe_search: bool) -> Resul
         .map(|s| s.to_string())
         .collect();
 
-    let (academic_all, archive_res) = tokio::join!(
+    let (academic_all, archive_res, agg_items) = tokio::join!(
         load_academic_index(),
         search_archive_page(&q, category, 0, safe_search),
+        search_aggregator_items(&q, language),
     );
 
     // Match ALL Academic Torrents entries (ZERO cap!).
@@ -1640,6 +1769,21 @@ pub async fn search_all(query: &str, category: &str, safe_search: bool) -> Resul
     for it in archive_items {
         if seen.insert(it.id.clone()) {
             items.push(it);
+        }
+    }
+
+    // Merge multi-source aggregator results (Knaben, YTS, Nyaa, TPB, FitGirl, Dodi), deduped
+    // by id against academic/archive entries already pushed. Respect the safe_search toggle by
+    // dropping explicit-content results, matching the academic/archive filtering.
+    for t in agg_items {
+        if safe_search
+            && is_explicit_content(&t.title, t.description.as_deref().unwrap_or(""), "", "")
+        {
+            continue;
+        }
+        let item = map_aggregator_item(&q_lc, detected_intent, t);
+        if seen.insert(item.id.clone()) {
+            items.push(item);
         }
     }
 

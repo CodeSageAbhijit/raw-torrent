@@ -120,6 +120,7 @@ struct DesktopApp {
     discover_sort: discover::SortMode,
     discover_hide_dead: bool,
     discover_safe_search: bool,
+    discover_hindi: bool,
     discover_expanded_id: Option<String>,
     discover_results: Arc<Mutex<Option<(u64, Result<discover::SearchBatch, String>)>>>,
     discover_more_results: Arc<Mutex<Option<(u64, Result<(Vec<discover::DiscoverItem>, usize, usize), String>)>>>,
@@ -305,6 +306,7 @@ impl DesktopApp {
             discover_sort: discover::SortMode::BestMatch,
             discover_hide_dead: false,
             discover_safe_search: true,
+            discover_hindi: false,
             discover_expanded_id: None,
             discover_results: Arc::new(Mutex::new(None)),
             discover_more_results: Arc::new(Mutex::new(None)),
@@ -924,6 +926,7 @@ impl DesktopApp {
         let seq = self.discover_search_seq;
         let cat = self.discover_category.to_string();
         let safe = self.discover_safe_search;
+        let hindi = self.discover_hindi;
         let results_slot = self.discover_results.clone();
         self.discover_searching = true;
         self.discover_loading_more = false;
@@ -931,7 +934,9 @@ impl DesktopApp {
         self.discover_error = None;
         let rt = self.rt.clone();
         rt.spawn(async move {
-            let res = discover::search_all(&q, &cat, safe).await;
+            // `language` selects a Hindi/multi filter; None = no language preference.
+            let language = if hindi { Some("hindi") } else { None };
+            let res = discover::search_all(&q, &cat, safe, language).await;
             if let Ok(mut g) = results_slot.lock() {
                 *g = Some((seq, res));
             }
@@ -1071,29 +1076,39 @@ impl DesktopApp {
         let url = item.torrent_url.clone();
         let rt = self.rt.clone();
         rt.spawn(async move {
-            let outcome = match discover::fetch_torrent_bytes(&url).await {
-                Ok(bytes) => {
+            // Build the torrent source: aggregator results are magnet-centric, so a `magnet:`
+            // URL goes straight to the engine; HTTP .torrent URLs are fetched into bytes first.
+            let source = if url.starts_with("magnet:") {
+                Ok(TorrentSource::Magnet(url.clone()))
+            } else {
+                discover::fetch_torrent_bytes(&url)
+                    .await
+                    .map(TorrentSource::TorrentFileBytes)
+            };
+            let outcome = match source {
+                Ok(source) => {
                     let eng = eng_slot.lock().ok().and_then(|g| g.clone());
-                    if let Some(engine) = eng {
-                        match engine
-                            .add_torrent(AddTorrentParams {
-                                source: TorrentSource::TorrentFileBytes(bytes),
-                                selected_files: None,
-                                overwrite: true,
-                                label: None,
-                            })
-                            .await
-                        {
-                            Ok(h) => {
-                                if let Ok(mut p) = pick_slot.lock() {
-                                    p.push_back(h.id());
+                    match eng {
+                        Some(engine) => {
+                            match engine
+                                .add_torrent(AddTorrentParams {
+                                    source,
+                                    selected_files: None,
+                                    overwrite: true,
+                                    label: None,
+                                })
+                                .await
+                            {
+                                Ok(h) => {
+                                    if let Ok(mut p) = pick_slot.lock() {
+                                        p.push_back(h.id());
+                                    }
+                                    (format!("Started: {title}"), false)
                                 }
-                                (format!("Started: {title}"), false)
+                                Err(e) => (format!("Add failed: {e:#}"), true),
                             }
-                            Err(e) => (format!("Add failed: {e:#}"), true),
                         }
-                    } else {
-                        ("Engine not ready yet".to_string(), true)
+                        None => ("Engine not ready yet".to_string(), true),
                     }
                 }
                 Err(e) => (e, true),
@@ -1270,9 +1285,61 @@ impl DesktopApp {
                 } else {
                     "Safe Search: Off"
                 }),
+        )
+        .child(
+            div()
+                .id("disc-hindi-filter")
+                .cursor_pointer()
+                .px_2p5()
+                .py_1()
+                .rounded_lg()
+                .bg(if self.discover_hindi {
+                    rgba(0xFF9F0A26).into()
+                } else {
+                    p.grouped_bg
+                })
+                .border_1()
+                .border_color(if self.discover_hindi {
+                    rgb(0xFF9F0A).into()
+                } else {
+                    p.hairline
+                })
+                .text_xs()
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(if self.discover_hindi {
+                    rgb(0xFF9F0A).into()
+                } else {
+                    p.text_secondary
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    sounds::play(SoundKind::Toggle, this.sound_enabled);
+                    this.discover_hindi = !this.discover_hindi;
+                    if !this.discover_query.trim().is_empty() {
+                        this.run_discover_search(cx);
+                    }
+                    cx.notify();
+                }))
+                .child(if self.discover_hindi {
+                    "Hindi: On"
+                } else {
+                    "Hindi: Off"
+                }),
         );
 
         let mut list = div().flex().flex_col().gap_2();
+        if self.discover_searching {
+            list = list.child(
+                div()
+                    .id("disc-loading-row")
+                    .px_3()
+                    .py_3()
+                    .rounded_lg()
+                    .bg(p.grouped_bg)
+                    .text_sm()
+                    .text_color(p.text_secondary)
+                    .child("Searching catalogs & checking live peer health…"),
+            );
+        }
         for item in items {
             let busy = active_dl.contains(&item.id);
             let expanded = self.discover_expanded_id.as_deref() == Some(item.id.as_str());

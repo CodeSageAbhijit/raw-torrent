@@ -1,0 +1,2 @@
+# Keep the Docker build context small — local build artifacts are rebuilt inside the image.
+target/

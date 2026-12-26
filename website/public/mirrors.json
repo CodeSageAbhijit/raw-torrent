@@ -1,0 +1,12 @@
+{
+  "generated": "2026-12-26",
+  "comment": "RawTorrent mirror manifest. When a torrent site changes domains, update the list here (or push a new version to any static host and set RAWTORRENT_MIRROR_MANIFEST_URL). First entry = preferred domain.",
+  "sites": {
+    "knaben": ["api.knaben.org"],
+    "yts": ["yts.mx", "yts.lt", "yts.yt"],
+    "nyaa": ["nyaa.si"],
+    "tpb": ["thepiratebay.org", "tpbs.to", "piratebay.online"],
+    "fitgirl": ["fitgirl-repacks.site", "fitgirl-repacks.xyz"],
+    "dodi": ["dodi-repacks.download", "dodi-repacks.site"]
+  }
+}

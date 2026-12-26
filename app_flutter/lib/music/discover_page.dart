@@ -3,8 +3,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter/widgets.dart';
 import '../engine_bridge.dart';
 import 'apple_components.dart';
 import 'apple_theme.dart';
@@ -1151,7 +1151,8 @@ class TorrentSearchService {
     }
   }
 
-  Future<SearchBatch> search(String query, String category, {bool safeSearch = true}) async {
+  Future<SearchBatch> search(String query, String category,
+      {bool safeSearch = true, String? language}) async {
     final q = query.trim();
     if (q.isEmpty) {
       return const SearchBatch(
@@ -1168,10 +1169,12 @@ class TorrentSearchService {
     final results = await Future.wait([
       _loadAcademicIndex(),
       searchArchivePage(q, category, start: 0, safeSearch: safeSearch),
+      _searchAggregator(q, detectedIntent, qLc, language, safeSearch),
     ]);
     final acadAll = results[0] as List<_AcademicEntry>;
     final (archiveItems, archiveTotal, filteredAdult, archiveError) =
         results[1] as (List<DiscoverItem>, int, int, String?);
+    final aggItems = results[2] as List<DiscoverItem>;
 
     final acadHits = acadAll.where((e) {
       final catOk = switch (category) {
@@ -1253,6 +1256,11 @@ class TorrentSearchService {
       if (seen.add(it.id)) out.add(it);
     }
 
+    // Merge multi-source aggregator results (Knaben, YTS, Nyaa), deduped by id.
+    for (final it in aggItems) {
+      if (seen.add(it.id)) out.add(it);
+    }
+
     return SearchBatch(
       items: sortDiscoverItems(out, SortMode.bestMatch),
       academicMatches: acadHits.length,
@@ -1262,6 +1270,376 @@ class TorrentSearchService {
       filteredAdult: filteredAdult,
       archiveError: archiveError,
     );
+  }
+
+  // ===== Multi-source torrent aggregator (Knaben, YTS, Nyaa) =====
+  //
+  // Free-tier friendly: calls public APIs/RSS directly from the client (no hosted backend).
+  // Mirrors the Rust `rawtorrent-aggregator` crate's unified model + filtering pipeline so
+  // desktop (GPUI) and mobile (Flutter) return consistent results. Sources that report no peer
+  // counts keep their results; the local pipeline drops low-seeder / empty-magnet items.
+
+  static const _knabenApiUrl = 'https://api.knaben.org/v2/search';
+  static const _ytsApiUrl = 'https://yts.mx/api/v2/list_movies.json';
+  static const _nyaaRssUrl = 'https://nyaa.si/';
+
+  /// Fan out to all aggregator sources, then apply the local pipeline (min-seeders filter,
+  /// info-hash dedup keeping the highest seeders, seeder-descending sort).
+  static Future<List<DiscoverItem>> _searchAggregator(
+    String query,
+    QueryIntent intent,
+    String qLc,
+    String? language,
+    bool safeSearch,
+  ) async {
+    final settled = await Future.wait([
+      _knabenSearch(query, intent, qLc).catchError((_) => <DiscoverItem>[]),
+      _ytsSearch(query, intent, qLc).catchError((_) => <DiscoverItem>[]),
+      _nyaaSearch(query, intent, qLc).catchError((_) => <DiscoverItem>[]),
+    ]);
+    final all = <DiscoverItem>[
+      for (final list in settled) ...list,
+    ];
+    return _filterAggregator(all, language, safeSearch);
+  }
+
+  /// Local pipeline mirroring `rawtorrent_aggregator::pipeline::apply`: drop low-seeder and
+  /// empty-magnet results, apply the optional language and safe-search filters, dedup by
+  /// info_hash (keep highest seeders), sort by seeders desc.
+  static List<DiscoverItem> _filterAggregator(
+      List<DiscoverItem> items, String? language, bool safeSearch) {
+    const minSeeders = 5;
+    final best = <String, DiscoverItem>{};
+    for (final it in items) {
+      if (it.torrentUrl == null || it.torrentUrl!.trim().isEmpty) continue;
+      if (it.seeders < minSeeders) continue;
+      if (language != null && !_languageOk(it, language)) continue;
+      if (safeSearch &&
+          _isExplicitContent(it.title, it.fullDescription, '', '')) {
+        continue;
+      }
+      final key = (it.infoHash != null && it.infoHash!.isNotEmpty)
+          ? it.infoHash!.toLowerCase()
+          : 'title:${it.title.toLowerCase()}|${it.source}';
+      final cur = best[key];
+      if (cur == null || it.seeders >= cur.seeders) best[key] = it;
+    }
+    return best.values.toList()..sort((a, b) => b.seeders.compareTo(a.seeders));
+  }
+
+  /// Client-side language check. For Hindi, sources often ignore the language param, so we fall
+  /// back to a title-keyword match (mirrors `rawtorrent_aggregator::pipeline::looks_hindi`).
+  static bool _languageOk(DiscoverItem it, String want) {
+    final w = want.toLowerCase();
+    final hay = '${it.title} ${it.category}'.toLowerCase();
+    if (w == 'hindi') return looksHindi(it.title) || hay.contains('hindi');
+    if (w == 'multi') return looksHindi(it.title) || hay.contains('multi');
+    return true; // unknown language preference → don't exclude
+  }
+
+  /// True if a title carries a common Hindi release tag.
+  static bool looksHindi(String title) {
+    final t = title.toLowerCase();
+    return t.contains('hindi') || t.contains('bollywood');
+  }
+
+  static Future<List<DiscoverItem>> _knabenSearch(
+      String query, QueryIntent intent, String qLc) async {
+    final uri = Uri.parse('$_knabenApiUrl?q=${Uri.encodeComponent(query)}');
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 12);
+    try {
+      final req = await client.getUrl(uri);
+      req.headers.set(HttpHeaders.userAgentHeader, 'RawTorrent/0.2');
+      final res = await req.close().timeout(const Duration(seconds: 18));
+      if (res.statusCode != 200) return [];
+      final body = await res.transform(utf8.decoder).join();
+      final json = jsonDecode(body);
+      final hits = (json['hits'] as List?) ?? [];
+      final out = <DiscoverItem>[];
+      for (final h in hits) {
+        final item = _mapKnabenHit(h, intent, qLc);
+        if (item != null) out.add(item);
+      }
+      return out;
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  static DiscoverItem? _mapKnabenHit(dynamic h, QueryIntent intent, String qLc) {
+    final title = (h['title'] as String?)?.trim();
+    if (title == null || title.isEmpty) return null;
+    final hash = (h['hash'] as String?)?.toLowerCase();
+    final magnetUrl = h['magnetUrl'] as String?;
+    final magnet = (magnetUrl != null && magnetUrl.trim().isNotEmpty)
+        ? magnetUrl
+        : (hash != null ? _aggMagnetFromHash(hash, title) : null);
+    if (magnet == null || magnet.trim().isEmpty) return null;
+    final bytes = (h['bytes'] as num?)?.toInt() ?? 0;
+    final seeders =
+        (h['liveSeeders'] as num?)?.toInt() ?? (h['seeders'] as num?)?.toInt() ?? 0;
+    final leechers =
+        (h['livePeers'] as num?)?.toInt() ?? (h['peers'] as num?)?.toInt() ?? 0;
+    final category = (h['category'] as String?)?.trim();
+    final tracker = h['tracker'] as String?;
+    final desc = _cleanText(h['description'] as String? ?? '');
+    final date = (h['date'] as String?) ?? (h['lastSeen'] as String?);
+    final grabs = (h['grabs'] as num?)?.toInt() ?? 0;
+    final health = seeders >= 10
+        ? HealthStatus.healthy
+        : (seeders >= 1 ? HealthStatus.lowPeers : HealthStatus.dead);
+    return _buildAggregatorItem(
+      id: 'agg_knaben_${hash ?? title.toLowerCase()}',
+      title: title,
+      desc: desc,
+      category: (category != null && category.isNotEmpty) ? category : 'General',
+      source: 'Knaben',
+      seeders: seeders,
+      leechers: leechers,
+      sizeBytes: bytes,
+      downloads: grabs,
+      health: health,
+      qLc: qLc,
+      intent: intent,
+      infoHash: hash,
+      magnet: magnet,
+      creator: tracker ?? 'Knaben',
+      year: _aggExtractYear(date),
+    );
+  }
+
+  static Future<List<DiscoverItem>> _ytsSearch(
+      String query, QueryIntent intent, String qLc) async {
+    final uri =
+        Uri.parse('$_ytsApiUrl?query_term=${Uri.encodeComponent(query)}&limit=20');
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 12);
+    try {
+      final req = await client.getUrl(uri);
+      req.headers.set(HttpHeaders.userAgentHeader, 'RawTorrent/0.2');
+      final res = await req.close().timeout(const Duration(seconds: 18));
+      if (res.statusCode != 200) return [];
+      final body = await res.transform(utf8.decoder).join();
+      final json = jsonDecode(body);
+      final movies = (json['data']?['movies'] as List?) ?? [];
+      final out = <DiscoverItem>[];
+      for (final m in movies) {
+        final item = _mapYtsMovie(m, intent, qLc);
+        if (item != null) out.add(item);
+      }
+      return out;
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  static DiscoverItem? _mapYtsMovie(dynamic m, QueryIntent intent, String qLc) {
+    final title = (m['title_long'] as String?) ?? (m['title'] as String?) ?? '';
+    if (title.trim().isEmpty) return null;
+    final torrents = (m['torrents'] as List?) ?? [];
+    if (torrents.isEmpty) return null;
+    // Pick the highest-seeder torrent for this movie.
+    dynamic best = torrents.first;
+    for (final t in torrents) {
+      if (((t['seed'] as num?)?.toInt() ?? 0) >
+          ((best['seed'] as num?)?.toInt() ?? 0)) {
+        best = t;
+      }
+    }
+    final hash = (best['hash'] as String?)?.toLowerCase();
+    final magnetUrl = best['url'] as String?;
+    final magnet = (magnetUrl != null && magnetUrl.startsWith('magnet:'))
+        ? magnetUrl
+        : (hash != null ? _aggMagnetFromHash(hash, title) : null);
+    if (magnet == null) return null;
+    final sizeBytes = _aggParseSize((best['size'] as String?) ?? '') ?? 0;
+    final seeders = (best['seed'] as num?)?.toInt() ?? 0;
+    final leechers = (best['peers'] as num?)?.toInt() ?? 0;
+    final genres = (m['genres'] as List?) ?? [];
+    final category = genres.isNotEmpty ? genres.first.toString() : 'Movies';
+    final poster = (m['large_cover_image'] as String?) ?? (m['poster_image'] as String?);
+    final yearVal = (m['year'] as num?)?.toInt();
+    final summary = _cleanText(m['summary'] as String? ?? '');
+    final health = seeders >= 10
+        ? HealthStatus.healthy
+        : (seeders >= 1 ? HealthStatus.lowPeers : HealthStatus.dead);
+    return _buildAggregatorItem(
+      id: 'agg_yts_${hash ?? title.toLowerCase()}',
+      title: title,
+      desc: summary,
+      category: category,
+      source: 'YTS',
+      seeders: seeders,
+      leechers: leechers,
+      sizeBytes: sizeBytes,
+      downloads: 0,
+      health: health,
+      qLc: qLc,
+      intent: intent,
+      infoHash: hash,
+      magnet: magnet,
+      posterUrl: poster,
+      creator: 'YTS',
+      year: yearVal != null ? yearVal.toString() : '',
+    );
+  }
+
+  static Future<List<DiscoverItem>> _nyaaSearch(
+      String query, QueryIntent intent, String qLc) async {
+    final uri = Uri.parse('$_nyaaRssUrl?page=rss&q=${Uri.encodeComponent(query)}');
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 12);
+    try {
+      final req = await client.getUrl(uri);
+      req.headers.set(HttpHeaders.userAgentHeader, 'RawTorrent/0.2');
+      final res = await req.close().timeout(const Duration(seconds: 18));
+      if (res.statusCode != 200) return [];
+      final body = await res.transform(utf8.decoder).join();
+      final out = <DiscoverItem>[];
+      var rest = body;
+      while (true) {
+        final start = rest.indexOf('<item>');
+        if (start < 0) break;
+        final afterStart = start + 6;
+        final endTag = rest.indexOf('</item>', afterStart);
+        final block = endTag < 0
+            ? rest.substring(afterStart)
+            : rest.substring(afterStart, endTag);
+        final item = _mapNyaaItem(block, intent, qLc);
+        if (item != null) out.add(item);
+        if (endTag < 0) break;
+        rest = rest.substring(endTag + 7);
+      }
+      return out;
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  static DiscoverItem? _mapNyaaItem(String block, QueryIntent intent, String qLc) {
+    final title = _tag(block, 'title');
+    if (title == null || title.trim().isEmpty) return null;
+    final hash = _tag(block, 'nyaa:infoHash')?.toLowerCase();
+    final seeders = int.tryParse(_tag(block, 'nyaa:seeders')?.trim() ?? '') ?? 0;
+    final leechers = int.tryParse(_tag(block, 'nyaa:leechers')?.trim() ?? '') ?? 0;
+    final sizeBytes = _aggParseSize(_tag(block, 'nyaa:size') ?? '') ?? 0;
+    final category = _tag(block, 'nyaa:category');
+    final pubDate = _tag(block, 'pubDate');
+    final magnet = _aggMagnetFromHash(hash ?? '0000000000000000000000000000000000000000', title);
+    final health = seeders >= 10
+        ? HealthStatus.healthy
+        : (seeders >= 1 ? HealthStatus.lowPeers : HealthStatus.dead);
+    return _buildAggregatorItem(
+      id: 'agg_nyaa_${hash ?? title.toLowerCase()}',
+      title: title,
+      desc: '',
+      category: category ?? 'General',
+      source: 'Nyaa',
+      seeders: seeders,
+      leechers: leechers,
+      sizeBytes: sizeBytes,
+      downloads: 0,
+      health: health,
+      qLc: qLc,
+      intent: intent,
+      infoHash: hash,
+      magnet: magnet,
+      creator: 'Nyaa',
+      year: _aggExtractYear(pubDate),
+    );
+  }
+
+  /// Shared mapper: builds a `DiscoverItem` from aggregator fields, computing score/health/
+  /// warnings via the same helpers the academic/archive paths use for consistent ranking.
+  static DiscoverItem _buildAggregatorItem({
+    required String id,
+    required String title,
+    required String desc,
+    required String category,
+    required String source,
+    required int seeders,
+    required int leechers,
+    required int sizeBytes,
+    required int downloads,
+    required HealthStatus health,
+    required String qLc,
+    required QueryIntent intent,
+    String? infoHash,
+    String? magnet,
+    String? posterUrl,
+    String creator = '',
+    String year = '',
+    String? torrentUrl,
+  }) {
+    final baseScore = computeHealthScore(
+      queryLc: qLc,
+      title: title,
+      desc: desc,
+      seeders: seeders,
+      leechers: leechers,
+      downloads: downloads,
+      health: health,
+    );
+    final (warnings, mult) = inspectItemSafety(
+      intent: intent,
+      title: title,
+      desc: desc,
+      category: category,
+      sizeBytes: sizeBytes,
+      health: health,
+    );
+    final score = (baseScore * mult).round().clamp(1, 100);
+    final subtitle = desc.length > 100
+        ? '${desc.substring(0, 100)}…'
+        : (desc.isNotEmpty ? desc : '$source · $category');
+    return DiscoverItem(
+      id: id,
+      title: title,
+      subtitle: subtitle,
+      fullDescription: desc,
+      category: category,
+      torrentUrl: torrentUrl ?? magnet,
+      infoHash: infoHash,
+      thumbnailUrl: posterUrl,
+      creator: creator.isNotEmpty ? creator : source,
+      year: year,
+      seeders: seeders,
+      leechers: leechers,
+      health: health,
+      sizeBytes: sizeBytes,
+      sizeLabel: _fmtBytes(sizeBytes),
+      downloads: downloads,
+      score: score,
+      source: source,
+      formatTags: extractFormatTags(title, desc),
+      warnings: warnings,
+    );
+  }
+
+  static String _aggMagnetFromHash(String hash, String name) =>
+      'magnet:?xt=urn:btih:${hash.toLowerCase()}&dn=${Uri.encodeComponent(name)}'
+      '&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce'
+      '&tr=udp%3A%2F%2Fopen.stealth.si%3A80%2Fannounce';
+
+  static String _aggExtractYear(String? date) {
+    if (date == null || date.isEmpty) return '';
+    return RegExp(r'\d{4}').firstMatch(date)?.group(0) ?? '';
+  }
+
+  /// Parse human sizes like "624.0 MiB", "1.5 GB", "700 MiB" into bytes.
+  static int? _aggParseSize(String s) {
+    s = s.trim();
+    final m = RegExp(r'^([\d.,]+)\s*([a-zA-Z]*)').firstMatch(s);
+    if (m == null) return null;
+    final num = double.tryParse(m.group(1)!.replaceAll(',', ''));
+    if (num == null) return null;
+    final double mult = switch (m.group(2)!.toLowerCase()) {
+      'b' || '' => 1,
+      'kib' || 'kb' || 'k' => 1024,
+      'mib' || 'mb' || 'm' => 1024 * 1024,
+      'gib' || 'gb' || 'g' => 1024 * 1024 * 1024,
+      'tib' || 'tb' || 't' => 1024 * 1024 * 1024 * 1024,
+      _ => 0,
+    };
+    return mult == 0 ? null : (num * mult).round();
   }
 }
 
@@ -1292,6 +1670,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
   bool _loadingMore = false;
   bool _hideDead = false;
   bool _safeSearch = true;
+  bool _hindiFilter = false;
   int _searchSeq = 0;
   SortMode _sortMode = SortMode.bestMatch;
   String? _searchError;
@@ -1358,7 +1737,12 @@ class _DiscoverPageState extends State<DiscoverPage> {
     });
 
     try {
-      final batch = await _service.search(q, _activeCategory, safeSearch: _safeSearch);
+      final batch = await _service.search(
+        q,
+        _activeCategory,
+        safeSearch: _safeSearch,
+        language: _hindiFilter ? 'hindi' : null,
+      );
       if (!mounted || seq != _searchSeq) return;
       setState(() {
         _results = batch.items;
@@ -1430,6 +1814,16 @@ class _DiscoverPageState extends State<DiscoverPage> {
       final url = item.torrentUrl;
       if (url == null || url.isEmpty) {
         widget.onError('No .torrent link available for this item.');
+        return;
+      }
+      // Aggregator results are magnet-centric: hand magnets straight to the engine.
+      if (url.startsWith('magnet:')) {
+        final (id, err) = await EngineBridge.addMagnet(url);
+        if (id >= 0) {
+          widget.onAdded(item.title);
+        } else {
+          widget.onError(err.isNotEmpty ? err : 'Could not start download');
+        }
         return;
       }
       final client = HttpClient()..connectionTimeout = const Duration(seconds: 12);
@@ -1762,6 +2156,33 @@ class _DiscoverPageState extends State<DiscoverPage> {
                     ),
                   ),
                 ),
+                const SizedBox(width: 6),
+                GestureDetector(
+                  onTap: () {
+                    HapticFeedback.selectionClick();
+                    setState(() => _hindiFilter = !_hindiFilter);
+                    if (_queryCtrl.text.trim().isNotEmpty) _search(_queryCtrl.text);
+                  },
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: _hindiFilter ? const Color(0x28FF9F0A) : p.fill,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(
+                        color: _hindiFilter ? const Color(0xFFFF9F0A) : p.hairline,
+                      ),
+                    ),
+                    child: Text(
+                      _hindiFilter ? 'Hindi: On' : 'Hindi: Off',
+                      style: musicStyle(
+                        color: _hindiFilter ? const Color(0xFFFF9F0A) : p.textSecondary,
+                        size: 11.5,
+                        weight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ),
               ],
             ),
           ),
@@ -1789,11 +2210,27 @@ class _DiscoverPageState extends State<DiscoverPage> {
             ),
           if (_searching)
             Padding(
-              padding: const EdgeInsets.all(24),
+              padding: const EdgeInsets.all(28),
               child: Center(
-                child: Text(
-                  'Searching catalogs & checking live peer health…',
-                  style: musicStyle(color: p.textSecondary, size: 13),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2.2,
+                        valueColor: AlwaysStoppedAnimation<Color>(p.accent),
+                      ),
+                    ),
+                    const SizedBox(width: 14),
+                    Flexible(
+                      child: Text(
+                        'Searching catalogs & checking live peer health…',
+                        style: musicStyle(color: p.textSecondary, size: 13),
+                      ),
+                    ),
+                  ],
                 ),
               ),
             )

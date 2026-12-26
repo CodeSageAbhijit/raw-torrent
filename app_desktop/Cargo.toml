@@ -9,6 +9,7 @@ license = "MIT"
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["runtime_shaders", "font-kit"] }
 rawtorrent_core = { path = "../rust_core", default-features = false }
+rawtorrent-aggregator = { path = "../aggregator" }
 hex = "0.4"
 ring = "0.17"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
