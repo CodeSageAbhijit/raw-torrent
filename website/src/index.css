@@ -149,6 +149,32 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
+@keyframes watermark-sweep {
+  0% {
+    background-position: 0% 50%;
+  }
+  100% {
+    background-position: 200% 50%;
+  }
+}
+
+.watermark-shimmer {
+  background-image: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0.04) 0%,
+    rgba(250, 36, 60, 0.48) 28%,
+    rgba(255, 107, 74, 0.55) 45%,
+    rgba(255, 159, 10, 0.42) 55%,
+    rgba(250, 36, 60, 0.25) 72%,
+    rgba(255, 255, 255, 0.04) 100%
+  );
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: watermark-sweep 3.2s linear infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

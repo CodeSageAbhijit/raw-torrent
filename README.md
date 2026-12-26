@@ -19,6 +19,14 @@ All binaries include corresponding `*-sha256.txt` checksums in the [latest relea
 
 ---
 
+## Release Trailer (60 FPS)
+
+[![Watch RawTorrent Release Trailer](docs/trailer-poster.webp)](https://github.com/CodeSageAbhijit/raw-torrent/releases/download/v0.2.5/rawtorrent-trailer-16x9-60fps.mp4)
+
+> Click the preview above to watch or download the full **1080p 60 FPS** trailer (`50s`, MP4) — or experience it inside the interactive MacBook showcase on **[apps.abhijit-kad.dev/rawtorrent](https://apps.abhijit-kad.dev/rawtorrent)**.
+
+---
+
 ## Architecture
 
 RawTorrent separates the BitTorrent engine from every platform UI so speed, memory efficiency, and protocol behavior stay consistent across devices:

@@ -8,6 +8,7 @@ import {
 } from './data/release';
 import { useLatestRelease } from './data/useLatestRelease';
 import HeroAppStage from './components/HeroAppStage';
+import HeroMacbookTrailer from './components/HeroMacbookTrailer';
 import P2pDiagram from './components/P2pDiagram';
 import InstallStepVisuals from './components/InstallStepVisuals';
 import SwarmRaceCard from './components/SwarmRaceCard';
@@ -18,6 +19,7 @@ import SupportSection from './components/SupportSection';
 import SpotlightCard from './components/SpotlightCard';
 import ScrollProgressBar from './components/ScrollProgressBar';
 import AnimatedCounter from './components/AnimatedCounter';
+import CloserCtaCard from './components/CloserCtaCard';
 
 const reveal = {
   initial: { opacity: 0, y: 22 },
@@ -248,6 +250,19 @@ export default function App() {
           </motion.div>
         </section>
 
+        {/* TRAILER SHOWCASE */}
+        <motion.section {...reveal} id="trailer" className="py-14 sm:py-16 border-t border-white/[0.07]">
+          <div className="text-center max-w-xl mx-auto mb-8">
+            <h2 className="text-3xl sm:text-4xl font-extrabold tracking-[-0.025em] leading-[1.12]">
+              See RawTorrent in action.
+            </h2>
+            <p className="text-muted mt-2.5 text-sm sm:text-base leading-relaxed">
+              Native speed across desktop and mobile — built on a single lightweight Rust engine.
+            </p>
+          </div>
+          <HeroMacbookTrailer />
+        </motion.section>
+
         {/* P2P ARCHITECTURE DIAGRAM */}
         <motion.section {...reveal} id="architecture" className="py-14 sm:py-16 border-t border-white/[0.07]">
           <div className="max-w-2xl mb-8">
@@ -362,14 +377,7 @@ export default function App() {
 
         {/* WATERMARK CLOSER CTA */}
         <motion.section {...reveal} className="py-14">
-          <div className="tr-card rounded-[26px] px-6 py-20 text-center relative overflow-hidden">
-            <div className="absolute inset-0 bg-[radial-gradient(ellipse_65%_55%_at_50%_0%,rgba(250,36,60,0.22),transparent_72%)] pointer-events-none" />
-            <div
-              aria-hidden="true"
-              className="absolute -bottom-6 left-1/2 -translate-x-1/2 text-[72px] sm:text-[134px] font-extrabold tracking-[-0.05em] text-white/[0.045] select-none pointer-events-none whitespace-nowrap leading-none"
-            >
-              RawTorrent
-            </div>
+          <CloserCtaCard>
             <h2 className="relative z-10 text-3xl sm:text-5xl font-extrabold tracking-[-0.03em] leading-[1.08] max-w-2xl mx-auto">
               Ditch the ad bloat. Download with pure Rust.
             </h2>
@@ -390,7 +398,7 @@ export default function App() {
                 View Source Code
               </a>
             </div>
-          </div>
+          </CloserCtaCard>
         </motion.section>
       </main>
 
