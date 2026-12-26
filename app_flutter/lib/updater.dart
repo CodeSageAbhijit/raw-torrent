@@ -15,7 +15,7 @@ class UpdateInfo {
 /// Hardened, non-blocking GitHub Releases update checker for Android.
 /// Enforces HTTPS + allowed GitHub hosts + mandatory `android-sha256.txt`.
 class AppUpdater {
-  static const currentVersion = '0.2.3';
+  static const currentVersion = '0.2.4';
   static const _apiUrl =
       'https://api.github.com/repos/CodeSageAbhijit/raw-torrent/releases/latest';
   static const _allowedHosts = {

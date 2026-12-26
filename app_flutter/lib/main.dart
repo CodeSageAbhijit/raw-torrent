@@ -63,7 +63,7 @@ class _RawTorrentMusicAppState extends State<RawTorrentMusicApp> {
   SessionModel? _deleteTarget;
   final Map<int, DateTime> _stallSnoozedUntil = {};
 
-  String _version = '0.2.3';
+  String _version = '0.2.4';
   String _downloadPath = '';
   double _ramGiB = 6.0;
   UpdateInfo? _availableUpdate;
@@ -105,7 +105,7 @@ class _RawTorrentMusicAppState extends State<RawTorrentMusicApp> {
       if (mounted) {
         setState(() {
           _engineReady = ok;
-          _version = (info['version'] as String?) ?? '0.2.3';
+          _version = (info['version'] as String?) ?? '0.2.4';
           _downloadPath = (info['downloadPath'] as String?) ?? '';
           _ramGiB = (info['ramGiB'] as num?)?.toDouble() ?? 6.0;
           final err = (info['error'] as String?) ?? '';
