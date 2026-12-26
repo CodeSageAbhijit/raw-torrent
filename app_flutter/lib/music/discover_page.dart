@@ -1285,6 +1285,14 @@ class TorrentSearchService {
 
   /// Fan out to all aggregator sources, then apply the local pipeline (min-seeders filter,
   /// info-hash dedup keeping the highest seeders, seeder-descending sort).
+  /// Hosted aggregator worker (Cloudflare Workers): one shared cache across all devices and
+  /// all 8 sources. Override at build time with
+  /// `--dart-define=RAWTORRENT_AGGREGATOR_URL=https://your-worker.example.com`.
+  static const _workerUrl = String.fromEnvironment(
+    'RAWTORRENT_AGGREGATOR_URL',
+    defaultValue: 'https://rawtorrent-aggregator.rawtorrent-aggregator.workers.dev',
+  );
+
   static Future<List<DiscoverItem>> _searchAggregator(
     String query,
     QueryIntent intent,
@@ -1292,6 +1300,10 @@ class TorrentSearchService {
     String? language,
     bool safeSearch,
   ) async {
+    // 1. Prefer the hosted worker (shared cache, all 8 sources).
+    final worker = await _workerSearch(query, language, safeSearch, intent, qLc);
+    if (worker != null) return worker;
+    // 2. Fallback: direct in-Dart fan-out (search keeps working if the worker is down).
     final settled = await Future.wait([
       _knabenSearch(query, intent, qLc).catchError((_) => <DiscoverItem>[]),
       _ytsSearch(query, intent, qLc).catchError((_) => <DiscoverItem>[]),
@@ -1301,6 +1313,99 @@ class TorrentSearchService {
       for (final list in settled) ...list,
     ];
     return _filterAggregator(all, language, safeSearch);
+  }
+
+  /// Call the hosted worker's `/api/v1/all/search`. Returns null on any failure so the
+  /// caller falls back to the direct fan-out path — the swap is invisible to the user.
+  static Future<List<DiscoverItem>?> _workerSearch(
+    String query,
+    String? language,
+    bool safeSearch,
+    QueryIntent intent,
+    String qLc,
+  ) async {
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 8);
+    try {
+      final langParam =
+          language != null ? '&language=${Uri.encodeComponent(language)}' : '';
+      final uri = Uri.parse(
+        '$_workerUrl/api/v1/all/search?query=${Uri.encodeComponent(query)}'
+        '&limit=60&min_seeders=5$langParam',
+      );
+      final req = await client.getUrl(uri);
+      req.headers.set(HttpHeaders.userAgentHeader, 'RawTorrent/0.2');
+      final res = await req.close().timeout(const Duration(seconds: 12));
+      if (res.statusCode != 200) return null;
+      final body = await res.transform(utf8.decoder).join();
+      final json = jsonDecode(body);
+      final data = (json['data'] as List?) ?? [];
+      final out = <DiscoverItem>[];
+      for (final t in data) {
+        final item = _mapWorkerItem(t, intent, qLc);
+        if (item == null) continue;
+        if (safeSearch &&
+            _isExplicitContent(item.title, item.fullDescription, '', '')) {
+          continue;
+        }
+        out.add(item);
+      }
+      return out;
+    } catch (_) {
+      return null; // worker unreachable → caller falls back to direct fan-out
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  /// Map a worker `UnifiedTorrent` JSON item into a `DiscoverItem`, reusing the same
+  /// scoring/health helpers as the direct-source paths. The worker already applied the
+  /// seeders filter, language filter, info-hash dedup, and seeders-desc sort.
+  static DiscoverItem? _mapWorkerItem(dynamic t, QueryIntent intent, String qLc) {
+    if (t is! Map) return null;
+    final title = (t['title'] as String?)?.trim();
+    if (title == null || title.isEmpty) return null;
+    final magnet = t['magnet_uri'] as String?;
+    final download = t['download_url'] as String?;
+    final torrentUrl = (magnet != null && magnet.trim().isNotEmpty) ? magnet : download;
+    if (torrentUrl == null || torrentUrl.trim().isEmpty) return null;
+
+    final rawSource = (t['source'] as String?) ?? 'worker';
+    final source = rawSource.isEmpty
+        ? 'Worker'
+        : rawSource[0].toUpperCase() + rawSource.substring(1);
+    final hash = t['info_hash'] as String?;
+    final desc = (t['description'] as String?) ?? '';
+    final rawCategory = (t['category'] as String?)?.trim();
+    final seedersNum = t['seeders'] as num?;
+    final seeders = seedersNum?.toInt() ?? 0;
+    // WP-sourced items have no peer data (null) → Unverified, not Dead.
+    final health = seedersNum == null
+        ? HealthStatus.unknown
+        : (seeders >= 10
+            ? HealthStatus.healthy
+            : (seeders >= 1 ? HealthStatus.lowPeers : HealthStatus.dead));
+    final extra = t['extra'] as Map?;
+
+    return _buildAggregatorItem(
+      id: 'agg_w_${rawSource}_${hash ?? title.toLowerCase()}',
+      title: title,
+      desc: desc,
+      category: (rawCategory != null && rawCategory.isNotEmpty) ? rawCategory : 'General',
+      source: source,
+      seeders: seeders,
+      leechers: (t['leechers'] as num?)?.toInt() ?? 0,
+      sizeBytes: (t['size_bytes'] as num?)?.toInt() ?? 0,
+      downloads: (extra?['grabs'] as num?)?.toInt() ?? 0,
+      health: health,
+      qLc: qLc,
+      intent: intent,
+      infoHash: hash,
+      magnet: magnet,
+      posterUrl: t['poster_image_url'] as String?,
+      creator: (extra?['tracker'] as String?) ?? source,
+      year: _aggExtractYear(t['publish_date'] as String?),
+      torrentUrl: torrentUrl,
+    );
   }
 
   /// Local pipeline mirroring `rawtorrent_aggregator::pipeline::apply`: drop low-seeder and

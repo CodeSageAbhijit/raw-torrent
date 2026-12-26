@@ -1514,17 +1514,36 @@ fn source_label(s: &str) -> &'static str {
     }
 }
 
-/// Run the multi-source aggregator (Knaben, YTS, Nyaa, TPB, FitGirl, Dodi) and return unified,
-/// filtered results. The aggregator crate applies the seeders threshold, magnet-presence drop,
-/// info-hash dedup, and seeder-descending sort internally.
+/// Hosted aggregator worker (Cloudflare Workers): one shared cache across all devices and
+/// all 8 sources. Override with the `RAWTORRENT_AGGREGATOR_URL` env var.
+fn aggregator_service_url() -> String {
+    std::env::var("RAWTORRENT_AGGREGATOR_URL").unwrap_or_else(|_| {
+        "https://rawtorrent-aggregator.rawtorrent-aggregator.workers.dev".to_string()
+    })
+}
+
+/// Run the multi-source aggregator (Knaben, YTS, Nyaa, TPB, FitGirl, Dodi, Academic, Archive)
+/// and return unified, filtered results. Prefers the hosted worker (shared cache); falls back
+/// to the in-process fan-out when the service is unreachable, so desktop search keeps working
+/// even if the worker is down or over quota. The pipeline (seeders threshold, magnet-presence
+/// drop, info-hash dedup, seeder-descending sort) runs on whichever path answers.
 async fn search_aggregator_items(query: &str, language: Option<&str>) -> Vec<UnifiedTorrent> {
     use rawtorrent_aggregator::{client, pipeline::FilterOptions};
-    let http = client::http_client();
     let opts = FilterOptions {
         min_seeders: 5,
         language: language.map(|s| s.to_string()),
         limit: Some(60),
     };
+    // 1. Hosted worker first (16 s client timeout covers a cold worker fan-out).
+    if let Ok(http) = http_client() {
+        if let Ok(res) =
+            client::search_via_service(&http, &aggregator_service_url(), query, &opts).await
+        {
+            return res.items;
+        }
+    }
+    // 2. Fallback: in-process fan-out (works with zero hosted infrastructure).
+    let http = client::http_client();
     client::search(&http, query, &opts).await.items
 }
 
