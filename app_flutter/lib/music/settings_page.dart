@@ -9,7 +9,6 @@ class SettingsPage extends StatelessWidget {
   final AppSettings settings;
   final String version;
   final String downloadPath;
-  final double ramGiB;
   final String? lastError;
   final bool isDark;
   final VoidCallback onToggleTheme;
@@ -23,7 +22,6 @@ class SettingsPage extends StatelessWidget {
     required this.settings,
     required this.version,
     required this.downloadPath,
-    required this.ramGiB,
     required this.lastError,
     required this.isDark,
     required this.onToggleTheme,

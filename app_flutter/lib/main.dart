@@ -65,7 +65,6 @@ class _RawTorrentMusicAppState extends State<RawTorrentMusicApp> {
 
   String _version = '0.2.4';
   String _downloadPath = '';
-  double _ramGiB = 6.0;
   UpdateInfo? _availableUpdate;
   bool _updateBusy = false;
   bool _updateSheetOpen = false;
@@ -107,7 +106,6 @@ class _RawTorrentMusicAppState extends State<RawTorrentMusicApp> {
           _engineReady = ok;
           _version = (info['version'] as String?) ?? '0.2.4';
           _downloadPath = (info['downloadPath'] as String?) ?? '';
-          _ramGiB = (info['ramGiB'] as num?)?.toDouble() ?? 6.0;
           _engineError = ok ? null : 'Unable to start downloads right now';
           if (!ok && _engineError != null) _lastError = _engineError;
         });
@@ -450,7 +448,6 @@ class _RawTorrentMusicAppState extends State<RawTorrentMusicApp> {
                     settings: _settings,
                     version: _version,
                     downloadPath: _downloadPath,
-                    ramGiB: _ramGiB,
                     lastError: _lastError,
                     isDark: isDark,
                     onToggleTheme: () {
