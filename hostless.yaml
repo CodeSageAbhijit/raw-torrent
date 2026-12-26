@@ -14,12 +14,14 @@ build:
   system: docker
 
 # Keep one warm replica — the whole point of the hosted path is an always-on cache
-# and a single shared IP hitting the torrent sources. Free plan allows 0.3 vCPU / 512 MB.
+# and a single shared IP hitting the torrent sources. The Free plan allows 0.3 vCPU /
+# 512 MB total; we request a modest 0.1 vCPU / 256 MB (plenty for an I/O-bound Rust
+# service) so other apps on the account still fit.
 scaling:
   min_replicas: 1
   max_replicas: 1
-  max_cpu: 0.3
-  max_memory: 512
+  max_cpu: 0.1
+  max_memory: 256
 
 health_check:
   type: http
