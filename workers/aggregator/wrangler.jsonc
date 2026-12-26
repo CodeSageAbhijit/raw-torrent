@@ -1,0 +1,15 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "rawtorrent-aggregator",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-26",
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "vars": {
+    "RAWTORRENT_MIRROR_MANIFEST_URL": "https://rawtorrent.abhijeet-kad.dev/mirrors.json"
+  }
+}

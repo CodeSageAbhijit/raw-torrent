@@ -1,0 +1,6 @@
+# Dependencies
+node_modules/
+
+# Wrangler local state (account info, dev registry, build caches)
+.wrangler/
+dev-registry/
