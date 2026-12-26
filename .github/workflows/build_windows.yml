@@ -32,6 +32,15 @@ jobs:
         with:
           workspaces: app_desktop
 
+      - name: Resolve version from Cargo.toml
+        id: ver
+        shell: pwsh
+        run: |
+          $line = (Get-Content app_desktop/Cargo.toml | Where-Object { $_ -match '^version\s*=' } | Select-Object -First 1)
+          $version = ($line -split '"')[1]
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=v$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
       - name: Build RawTorrent Desktop (GPUI + rawtorrent_core)
         working-directory: app_desktop
         run: cargo build --release --target x86_64-pc-windows-msvc
@@ -46,10 +55,8 @@ jobs:
       - name: Publish Windows build to public GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.2.3
-          name: RawTorrent v0.2.3
-          body: Native Rust v0.2.3 — animated live update progress UI, live website release auto-sync, ephemeral port fallback on busy port 6881, faster verified UDP tracker pool (replaced 2 dead DNS trackers), and updated Ubuntu 24.04.4 / Debian 13.8.0 curated ISO links.
-          make_latest: true
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: RawTorrent ${{ steps.ver.outputs.tag }}
           files: |
             rawtorrent-desktop-windows-x64.exe
             windows-sha256.txt
@@ -67,6 +74,13 @@ jobs:
         with:
           workspaces: app_desktop
 
+      - name: Resolve version from Cargo.toml
+        id: ver
+        run: |
+          VERSION=$(grep '^version =' app_desktop/Cargo.toml | head -n 1 | cut -d'"' -f2)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+
       - name: Build RawTorrent Desktop (macOS GPUI + rawtorrent_core)
         working-directory: app_desktop
         run: cargo build --release
@@ -83,10 +97,8 @@ jobs:
       - name: Publish macOS DMG to public GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.2.3
-          name: RawTorrent v0.2.3
-          body: Native Rust v0.2.3 — animated live update progress UI, live website release auto-sync, ephemeral port fallback on busy port 6881, faster verified UDP tracker pool (replaced 2 dead DNS trackers), and updated Ubuntu 24.04.4 / Debian 13.8.0 curated ISO links.
-          make_latest: true
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: RawTorrent ${{ steps.ver.outputs.tag }}
           files: |
             RawTorrent-macOS-arm64.dmg
             macos-sha256.txt

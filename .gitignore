@@ -81,3 +81,10 @@ build_error*.log
 # Release website build outputs
 /website/node_modules/
 /website/dist/
+
+# Cloudflare Workers local deps & cache
+/workers/**/node_modules/
+/workers/**/.wrangler/
+
+# Local AI editor/agent settings
+/.claude/
