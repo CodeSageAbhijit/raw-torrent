@@ -12,6 +12,10 @@ build_context_directory: aggregator
 
 build:
   system: docker
+  # Explicit small build sizing — the platform defaults (1 vCPU / 4096 MB) exceed
+  # the Free plan cap and can fail the "resources don't fit" check.
+  max_cpu: 0.3
+  max_memory: 512
 
 # Keep one warm replica — the whole point of the hosted path is an always-on cache
 # and a single shared IP hitting the torrent sources. The Free plan allows 0.3 vCPU /
